@@ -103,6 +103,7 @@ class ClaudeCLIProvider:
         self._scratch = Path(tempfile.mkdtemp(prefix="ctfsolve-claude-"))
         self._sid: str | None = None
         self._sent = 0
+        self._cost_seen = 0.0  # resume: total_cost_usd is the session's running total, not this call's cost
 
     def turn(self, system: str, messages: list[dict], tools: list[dict]) -> Turn:
         names = [t["name"] for t in tools]
@@ -139,9 +140,14 @@ class ClaudeCLIProvider:
                       cache_write=u.get("cache_creation_input_tokens", 0))
         models = list(d.get("modelUsage", {}).keys())
         model = models[0] if models else (self.model or "claude-default")
+        reported = d.get("total_cost_usd")
+        if self.session == "resume" and reported is not None:
+            # Measured: in resume mode the CLI reports a running session total (two identical calls gave
+            # 0.000124 then 0.000255). The per-call cost is the difference from the previous reading.
+            reported, self._cost_seen = max(0.0, reported - self._cost_seen), reported
         meta = {"source": self.name, "mode": self.session, "session_id": d.get("session_id"),
                 "exit_code": p.returncode, "duration_ms": d.get("duration_ms"),
-                "reported_cost_usd": d.get("total_cost_usd"), "num_turns": d.get("num_turns"),
+                "reported_cost_usd": reported, "num_turns": d.get("num_turns"),
                 "backend_tool_calls": 0}
         return action_to_turn(d["structured_output"], call_id=f"claude-{d.get('uuid', '')[:8]}",
                               usage=usage, model=model, meta=meta, wall_s=wall)

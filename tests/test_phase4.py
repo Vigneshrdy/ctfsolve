@@ -187,6 +187,40 @@ class CompactionStabilityTest(unittest.TestCase):
         self.assertLessEqual(every_four, 3)
 
 
+class ResumeCostTest(unittest.TestCase):
+    """Fix 5: resume-mode cost is a running session total. Per-call cost must be the difference, or the
+    sum over a session overcounts (Phase 2 and Phase 4 resume cost figures were affected)."""
+
+    @staticmethod
+    def output(session, total_cost):
+        return subprocess.CompletedProcess([], 0, stderr=b"", stdout=json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "session_id": session, "uuid": "u" * 8,
+            "usage": {"input_tokens": 2, "output_tokens": 4, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 600},
+            "modelUsage": {"m": {}}, "total_cost_usd": total_cost,
+            "structured_output": {"tool": "bash", "cmd": "ls", "sha256": "", "start": 0, "end": 0,
+                                  "kind": "", "summary": "", "flag": "", "reason": ""}}).encode())
+
+    def test_resume_records_per_call_cost_not_running_total(self):
+        outs = [self.output("S", 0.10), self.output("S", 0.25)]
+        p = cli_backends.ClaudeCLIProvider("", session="resume", binary="claude")
+        with mock.patch.object(cli_backends, "_run", side_effect=outs):
+            t1 = p.turn("SYS", MSGS, [{"name": "bash"}])
+            t2 = p.turn("SYS", MSGS + [{"role": "assistant", "content": []}], [{"name": "bash"}])
+        self.assertAlmostEqual(t1.meta["reported_cost_usd"], 0.10)
+        self.assertAlmostEqual(t2.meta["reported_cost_usd"], 0.15)
+        self.assertAlmostEqual(t1.meta["reported_cost_usd"] + t2.meta["reported_cost_usd"], 0.25)
+
+    def test_stateless_cost_is_reported_as_is(self):
+        p = cli_backends.ClaudeCLIProvider("", session="stateless", binary="claude")
+        with mock.patch.object(cli_backends, "_run", side_effect=[self.output("S", 0.10),
+                                                                  self.output("T", 0.10)]):
+            a = p.turn("SYS", MSGS, [{"name": "bash"}])
+            b = p.turn("SYS", MSGS, [{"name": "bash"}])
+        self.assertAlmostEqual(a.meta["reported_cost_usd"], 0.10)
+        self.assertAlmostEqual(b.meta["reported_cost_usd"], 0.10)
+
+
 class BudgetTerminationTest(unittest.TestCase):
     """Graceful budget stop, with mocked model responses. No live usage is spent."""
 
