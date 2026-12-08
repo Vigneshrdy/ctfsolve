@@ -9,7 +9,7 @@ from pathlib import Path
 from ctfsolve.report import build
 
 FLAG = "CTF{test_secret_123}"
-TOKEN = "ctfd_tok_planted_987654"
+TOKEN = "PLANTED-NOT-A-REAL-TOKEN"
 
 
 def rec(id_, title, status, **kw):
