@@ -34,7 +34,7 @@ Config is JSON. Relative paths resolve against the config file's directory.
   "limits": {"max_tokens": 300000, "max_usd": 1.0, "max_turns": 30, "max_wall_s": 900},
   "lab_allowed_hosts": ["127.0.0.1", "localhost"],
   "stall_turns": 6,
-  "compact_after": 6,
+  "compact_after": 0,
   "prompt_cache": true,
   "shape_outputs": true,
   "dedupe_repeats": true
@@ -45,6 +45,7 @@ Config is JSON. Relative paths resolve against the config file's directory.
 - `limits`: the budget. For subscription CLIs, token and turn limits are the real control. `max_usd` only counts prices you configure yourself.
 - `lab_allowed_hosts`: the CTFd client refuses any host not on this list.
 - `shape_outputs`, `dedupe_repeats`, `prompt_cache`: ablation switches, used to measure what each optimization saves.
+- `compact_after`: the turn count after which old context is trimmed. `0` disables compaction. `lab/config.bench.json` intentionally keeps `6` for the frozen benchmark.
 
 ## Usage
 
@@ -88,6 +89,19 @@ python3 seed.py            # loads every challenge in lab/answers.json; --reset 
 - `lab/make_dataset.py` writes 40 challenges (`lab-04`..`lab-43`) at three difficulties: one encoding layer, a substitution or single-byte XOR with an unknown key, and three stacked layers. Output is deterministic and each chain is round-trip checked.
 - Both write answers into `lab/answers.json`, which is git-ignored and must not be published.
 - Category-specific isolated environments (pwn, web, forensics images) are not built yet. All current challenges run in the same `ctfsolve-sandbox:kali-2026.1` sandbox.
+
+## Operations
+
+Run from the repo root. Scripts use `DOCKER_HOST` if it is set, otherwise `unix:///var/run/docker.sock`.
+
+- Set up: `lab/ctfd/setup.sh` (writes `lab/ctfd/.env`, mode 600), then `python3 lab/ctfd/bootstrap.py`.
+- Start: `scripts/up.sh` (waits until http://127.0.0.1:8000/ answers).
+- Import: `python3 -m ctfsolve collection scan --root ~/ctf --out runtime/ctf`, then `export CTFD_TOKEN=$(sed -n 's/^CTFD_TOKEN=//p' lab/ctfd/.env)` and `python3 -m ctfsolve collection publish --out runtime/ctf`.
+- Test: `scripts/test.sh`.
+- Backup: `scripts/backup.sh <dest-dir>` writes a timestamped directory with a DB dump, uploads, manifest and evaluator copies, and `SHA256SUMS`.
+- Restore: `scripts/restore.sh <backup-dir> --yes` verifies checksums, then overwrites the lab database and uploads. Destructive.
+- Clean: `scripts/clean.sh [--older-than-days N] [--apply]` lists stale bench work dirs and instances; dry run by default.
+- Stop: `scripts/down.sh` (keeps volumes).
 
 ## Architecture
 
