@@ -1,0 +1,18 @@
+{
+  "work_root": "../data/bench/_unused",
+  "blob_root": "../data/blobs",
+  "db_path": "../data/bench/_unused.sqlite",
+  "skills_root": "/home/headcracked/.claude/skills",
+  "sandbox": {"image": "ctfsolve-sandbox:kali-2026.1", "network": "none", "memory": "512m", "cpus": "1", "pids": 128},
+  "rungs": [{"name": "r0", "provider": "claude-cli", "model": "", "session": "stateless"}],
+  "stall_turns": 6,
+  "compact_after": 0,
+  "compact_block": 1,
+  "prompt_cache": true,
+  "shape_outputs": true,
+  "dedupe_repeats": true,
+  "limits": {"max_tokens": 150000, "max_usd": 1000000, "max_turns": 8, "max_wall_s": 600},
+  "prices": {},
+  "platform_ids": "runtime/platform_ids.json",
+  "lab_allowed_hosts": ["127.0.0.1", "localhost"]
+}
