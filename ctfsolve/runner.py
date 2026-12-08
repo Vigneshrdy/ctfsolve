@@ -17,6 +17,7 @@ from .config import Config
 from .ladder import Ladder, Rung
 from .meta import ChallengeMeta
 from .models import AnthropicProvider, Provider, ProviderError
+from .audit import AuditLog
 from .sandbox import DockerSandbox
 from .solver import solve
 from .store import Store
@@ -93,9 +94,10 @@ def run_challenge(meta: ChallengeMeta, cfg: Config, adapter: PlatformAdapter | N
     meter = Meter(cfg.limits, cfg.prices)
 
     t0 = time.monotonic()
+    audit = AuditLog(work / "audit.jsonl", meta.id)  # raw local log; work/ is git-ignored
     with DockerSandbox(ws, image=cfg.sandbox.image, network=cfg.sandbox.network,
                        memory=cfg.sandbox.memory, cpus=cfg.sandbox.cpus,
-                       pids=cfg.sandbox.pids) as sb:
+                       pids=cfg.sandbox.pids, audit=audit) as sb:
         toolbox = ToolBox(cid=meta.id, sandbox=sb, blobs=blobs, store=store, verifier=verifier,
                           flag_re=flag_re, candidates_path=work / "candidates.jsonl",
                           skill_path=skill, shape_outputs=cfg.shape_outputs,
@@ -106,6 +108,7 @@ def run_challenge(meta: ChallengeMeta, cfg: Config, adapter: PlatformAdapter | N
                         compact_block=cfg.compact_block)
 
     store.set_status(meta.id, outcome.status)
+    audit.run_end(outcome.status, outcome.detail)
     report = {
         "challenge": meta.id,
         "category": category,

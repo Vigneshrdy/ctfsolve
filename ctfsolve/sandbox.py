@@ -9,9 +9,12 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+
+from .audit import AuditLog, now, reason_for
 
 WORKDIR = "/challenge"
 FORBIDDEN_NETWORKS = {"host", "bridge", "default", "container"}
@@ -28,7 +31,7 @@ class ExecResult:
 class DockerSandbox:
     def __init__(self, workspace: Path, *, image: str, network: str = "none",
                  memory: str = "1g", cpus: str = "1", pids: int = 256,
-                 max_output: int = 2_000_000):
+                 max_output: int = 2_000_000, audit: AuditLog | None = None):
         if network in FORBIDDEN_NETWORKS:
             raise ValueError(f"network {network!r} not allowed; use 'none' or a named lab network")
         self.workspace = Path(workspace).resolve()
@@ -38,6 +41,7 @@ class DockerSandbox:
         self.cpus = cpus
         self.pids = pids
         self.max_output = max_output
+        self.audit = audit
         self.name = f"ctfs-{uuid.uuid4().hex[:12]}"
 
     def __enter__(self) -> "DockerSandbox":
@@ -69,9 +73,14 @@ class DockerSandbox:
         inner = (f"timeout -s KILL {int(timeout_s)} bash -c {shlex.quote(cmd)} 2>&1 "
                  f"| head -c {self.max_output}")
         argv = ["docker", "exec", "-w", WORKDIR, self.name, "bash", "-o", "pipefail", "-c", inner]
+        started, t0 = now(), time.monotonic()
         try:
             p = subprocess.run(argv, capture_output=True, timeout=timeout_s + 20)
+            res = ExecResult(p.returncode, p.stdout, p.returncode in (124, 137), len(p.stdout) >= self.max_output)
         except subprocess.TimeoutExpired:
-            return ExecResult(124, b"", True, False)
-        timed_out = p.returncode in (124, 137)
-        return ExecResult(p.returncode, p.stdout, timed_out, len(p.stdout) >= self.max_output)
+            res = ExecResult(124, b"", True, False)
+        if self.audit:
+            self.audit.exec_record(cmd, started=started, duration_s=time.monotonic() - t0,
+                                   exit_code=res.exit_code, timed_out=res.timed_out, truncated=res.truncated,
+                                   reason=reason_for(res.exit_code, res.timed_out, res.truncated))
+        return res

@@ -3,11 +3,12 @@
 Skipped when the Docker daemon or the sandbox image is missing (build it from sandbox/).
 """
 
-import subprocess
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from ctfsolve.audit import AuditLog
 from ctfsolve.sandbox import DockerSandbox
 from tests.test_docker import IMAGE, docker_ok
 
@@ -48,6 +49,23 @@ class SandboxDependencyTest(unittest.TestCase):
         r = self.sb.exec("command -v python3 xxd openssl file strings hexdump unzip >/dev/null", timeout_s=30)
         self.assertNotEqual(r.exit_code, 127)
         self.assertEqual(r.exit_code, 0)
+
+
+@unittest.skipUnless(docker_ok(), f"docker daemon or {IMAGE} image not available")
+class SandboxAuditTest(unittest.TestCase):
+    def test_exec_is_audited_with_exit_code_and_redacted_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            log = Path(d) / "work" / "audit.jsonl"
+            with DockerSandbox(ws, image=IMAGE, network="none", audit=AuditLog(log, "c1")) as sb:
+                r = sb.exec("TOKEN_X=sekret sh -c 'exit 3'", timeout_s=30)
+            self.assertEqual(r.exit_code, 3)
+            rec = json.loads(log.read_text().splitlines()[0])
+            self.assertEqual(rec["exit_code"], 3)
+            self.assertEqual(rec["reason"], "nonzero_exit")
+            self.assertNotIn("sekret", json.dumps(rec))
+            self.assertIn("TOKEN_X=<redacted>", rec["cmd"])
 
 
 if __name__ == "__main__":
