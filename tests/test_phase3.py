@@ -134,6 +134,38 @@ class BenchTest(unittest.TestCase):
             st = bench.status(out)
             self.assertEqual(st["errors"], ["claude-stateless lab-02 r1: RuntimeError: platform unreachable"])
 
+    def test_pilot_budget_stops_between_trials_and_keeps_finished_rows(self):
+        plan = [("claude-stateless", f"lab-0{n}", 1) for n in (1, 2, 3)]
+        calls = []
+
+        def run_one(config, cid, rep):
+            calls.append(cid)
+            if len(calls) == 2:
+                raise bench.PilotBudgetExhausted("spent")
+            return {"status": "solved", "totals": {"input_tokens": 10}}
+
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(d)
+            bench.execute(plan, run_one, out, done=set())
+            self.assertEqual(calls, ["lab-01", "lab-02"])  # loop stops, third trial never starts
+            rows = bench.read_rows(out)
+            self.assertEqual([r["challenge"] for r in rows], ["lab-01"])  # not-run trial is not recorded
+            self.assertEqual(rows[0]["status"], "solved")
+
+    def test_trials_csv_has_token_columns_and_models(self):
+        rows = [{"config": "claude-stateless", "challenge": "lab-20", "rep": 1, "status": "solved",
+                 "difficulty": 2, "category": "crypto", "detail": "", "wall_s": 9.5, "token_limit": 150000,
+                 "models": ["claude-x"], "totals": {"input_tokens": 18, "cached_tokens": 900,
+                                                     "cache_write_tokens": 100, "output_tokens": 50,
+                                                     "reasoning_tokens": 0, "model_calls": 2, "tool_calls": 1,
+                                                     "repeated_tool_calls": 0}}]
+        with tempfile.TemporaryDirectory() as d:
+            path = bench.write_trials_csv(Path(d), rows)
+            lines = path.read_text().splitlines()
+            self.assertIn("billed", lines[0])
+            self.assertIn("1068", lines[1].split(","))  # 18 + 900 + 100 + 50
+            self.assertIn("claude-x", lines[1])
+
     def test_estimate_has_expected_and_hard_cap(self):
         plan = [("claude-stateless", f"lab-{n:02d}", 1) for n in range(1, 44)]
         est = bench.estimate(plan, {"claude-stateless": 6000.0}, max_tokens=150_000)

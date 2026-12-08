@@ -67,6 +67,32 @@ def load_seed():
     return mod
 
 
+class PilotBudgetExhausted(Exception):
+    """Raised before a trial starts when the pilot-wide token budget is spent. Not recorded as a trial."""
+
+
+TRIAL_FIELDS = [
+    "config", "challenge", "rep", "difficulty", "category", "status", "detail", "wall_s", "model_calls",
+    "tool_calls", "repeated_tool_calls", "input_uncached", "cached_read", "cache_write", "output",
+    "reasoning", "billed", "token_limit", "models",
+]
+
+
+def write_trials_csv(out: Path, rows: list[dict]) -> Path:
+    path = out / "trials.csv"
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=TRIAL_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            t = r.get("totals", {})
+            w.writerow({**r, "input_uncached": t.get("input_tokens", 0), "cached_read": t.get("cached_tokens", 0),
+                        "cache_write": t.get("cache_write_tokens", 0), "output": t.get("output_tokens", 0),
+                        "reasoning": t.get("reasoning_tokens", 0), "model_calls": t.get("model_calls", 0),
+                        "tool_calls": t.get("tool_calls", 0), "repeated_tool_calls": t.get("repeated_tool_calls", 0),
+                        "billed": sum(t.get(k, 0) for k in BILLED), "models": ";".join(r.get("models", []))})
+    return path
+
+
 def trial_key(row: dict) -> str:
     return f"{row['config']}|{row['challenge']}|{row['rep']}"
 
@@ -100,6 +126,9 @@ def execute(plan: list[tuple[str, str, int]], run_one: Callable[[str, str, int],
         t0 = time.monotonic()
         try:
             row.update(run_one(config_name, cid, rep))
+        except PilotBudgetExhausted as e:
+            print(f"stop: {e}")
+            break
         except Exception as e:  # recorded, not fatal: one broken trial must not stop the matrix
             row.update({"status": "error", "detail": f"{type(e).__name__}: {str(e)[:300]}", "totals": {}})
         row.setdefault("wall_s", round(time.monotonic() - t0, 2))
@@ -160,18 +189,24 @@ def baseline_means(paths: list[Path]) -> dict[str, float]:
     return {k: sum(v) / len(v) for k, v in sums.items()}
 
 
-def estimate(plan: list[tuple[str, str, int]], means: dict[str, float], max_tokens: int) -> dict:
+def estimate(plan: list[tuple[str, str, int]], means: dict[str, float], max_tokens: int,
+             budget_total: int | None = None) -> dict:
     per_config: dict[str, int] = {}
     for config_name, _, _ in plan:
         per_config[config_name] = per_config.get(config_name, 0) + 1
+    cap = len(plan) * max_tokens
+    note = "trials x max_tokens; the budget meter stops each trial at this value"
+    if budget_total is not None:
+        cap = min(cap, budget_total)
+        note = f"pilot-wide budget {budget_total}; each trial is capped at what remains"
     return {
         "trials": len(plan),
         "per_config_trials": per_config,
         "expected_billed_tokens": {c: round(n * means[c]) if c in means else None
                                    for c, n in per_config.items()},
         "expected_note": "trials x mean of earlier measured trials (easy set only); harder challenges likely cost more",
-        "hard_cap_billed_tokens": len(plan) * max_tokens,
-        "hard_cap_note": "trials x max_tokens; the budget meter stops each trial at this value",
+        "hard_cap_billed_tokens": cap,
+        "hard_cap_note": note,
     }
 
 
@@ -200,6 +235,8 @@ def main() -> int:
     ap.add_argument("--estimate", action="store_true", help="print plan and estimate; no calls")
     ap.add_argument("--baseline", type=Path, action="append", default=None,
                     help="measured summary.csv to base the estimate on (repeatable)")
+    ap.add_argument("--budget-total", type=int, default=None,
+                    help="pilot-wide billed-token cap; each trial is capped at what remains; stop when spent")
     ap.add_argument("--confirm", action="store_true", help="required for a live run")
     args = ap.parse_args()
 
@@ -217,7 +254,8 @@ def main() -> int:
 
     if args.estimate or not args.confirm:
         baselines = args.baseline or sorted(HERE.glob("data/bench/*/summary.csv"))
-        print(json.dumps(estimate(plan, baseline_means(baselines), base.limits.max_tokens), indent=2))
+        print(json.dumps(estimate(plan, baseline_means(baselines), base.limits.max_tokens, args.budget_total),
+                         indent=2))
         print("dry run. Add --confirm to spend subscription quota on live CLI calls.")
         return 0
 
@@ -238,22 +276,34 @@ def main() -> int:
     adapter = CTFdAdapter("http://127.0.0.1:8000", token(), base.lab_allowed_hosts)
 
     def run_one(config_name: str, cid: str, rep: int) -> dict:
+        spent = sum(r.get("totals", {}).get(k, 0) for r in read_rows(out) for k in BILLED)
+        limit = base.limits.max_tokens
+        if args.budget_total is not None:
+            remaining = args.budget_total - spent
+            if remaining <= 0:
+                raise PilotBudgetExhausted(f"pilot budget {args.budget_total} spent ({spent}); completed trials kept")
+            limit = min(limit, remaining)
         seed.reset_lab()
         seed.main()
         meta = ChallengeMeta.load(LAB / cid / "challenge.json")  # reload: seeding assigns platform ids
+        raw = json.loads((LAB / cid / "challenge.json").read_text())
         trial = out / f"{config_name}__{cid}__r{rep}"
         cfg = replace(base, work_root=trial / "work", db_path=trial / "state.sqlite",
-                      rungs=(CONFIGS[config_name],))
+                      rungs=(CONFIGS[config_name],), limits=replace(base.limits, max_tokens=limit))
         t0 = time.monotonic()
         report = run_challenge(meta, cfg, adapter)
         return {"status": report["status"], "wall_s": round(time.monotonic() - t0, 2),
+                "difficulty": raw.get("difficulty", 1), "category": meta.category,
                 "escalations": report["escalations"], "budget_stop": report["budget_stop"],
-                "totals": report["totals"], "detail": report["detail"],
+                "totals": report["totals"], "detail": report["detail"], "token_limit": limit,
                 "models": models_used(trial / "state.sqlite"),
                 "cli_versions": {k: cli.get(k, {}).get("version") for k in ("claude", "codex")}}
 
-    execute(plan, run_one, out, done)
-    print(f"wrote {write_summary(out, read_rows(out))}")
+    try:
+        execute(plan, run_one, out, done)
+    finally:  # summaries are written even if the run is interrupted; trials.jsonl is already durable
+        rows = read_rows(out)
+        print(f"wrote {write_summary(out, rows)} and {write_trials_csv(out, rows)}")
     return 0
 
 
