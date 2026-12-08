@@ -48,23 +48,32 @@ Config is JSON. Relative paths resolve against the config file's directory.
 
 ## Usage
 
-Solve one challenge (challenge directory contains `challenge.json`):
+Write a run config for one CTFd target. The wizard stores only the **name** of the environment variable that holds the token, never the token. It refuses non-local hosts unless `--allow-remote` is given, and refuses a token-looking value as the variable name:
 
 ```bash
-export CTFD_TOKEN=...          # token from lab/ctfd/.env, or your own lab token
-python3 -m ctfsolve run lab/lab-01 --config lab/config.lab.json --ctfd-url http://127.0.0.1:8000
+python3 -m ctfsolve init --ctfd-url http://127.0.0.1:8000 --provider claude-cli --session stateless --out ctfsolve.json
+python3 -m ctfsolve detect                       # installed CLI versions and login state, no account identifiers
+```
+
+Solve one challenge (directory contains `challenge.json`):
+
+```bash
+export CTFD_TOKEN=...          # from lab/ctfd/.env, or your own lab token
+python3 -m ctfsolve run lab/lab-01 --config ctfsolve.json
 ```
 
 Exit status is 0 only when the platform reports the flag as correct. The JSON report lists status, budget use, and tool calls.
 
-Benchmark (dry run by default; `--confirm` runs live model calls and spends subscription quota):
+Benchmark. Live runs need `--confirm` because they spend subscription quota:
 
 ```bash
-python3 bench.py                                   # show plan only
-python3 bench.py --configs claude-stateless --confirm
+python3 bench.py --estimate --challenges lab-01,lab-04          # plan and resource estimate, no calls
+python3 bench.py --configs claude-stateless --confirm           # live run, all lab-* challenges
+python3 bench.py --resume data/bench/<run> --confirm            # continue after an interruption
+python3 bench.py --status data/bench/<run>                      # progress, errors, solved count
 ```
 
-Each trial resets the lab CTFd, uses a fresh work directory and SQLite database, and writes `trials.jsonl` and `summary.csv` under `data/bench/`.
+Each trial resets the lab CTFd and gets its own work directory and SQLite database. A failing trial is recorded as `error` and the run continues. Results go to `trials.jsonl` (one line per trial, written as each finishes) and `summary.csv`.
 
 ## Lab
 
@@ -72,10 +81,13 @@ Each trial resets the lab CTFd, uses a fresh work directory and SQLite database,
 cd lab/ctfd
 ./setup.sh                 # writes .env (mode 600) and starts CTFd on 127.0.0.1:8000
 python3 bootstrap.py       # completes the first-run setup, mints an API token into .env
-python3 seed.py            # loads lab challenges; --reset deletes them first
+python3 seed.py            # loads every challenge in lab/answers.json; --reset deletes the lab first
 ```
 
-`lab/make_lab.py` regenerates the challenge files and writes the answer key to `lab/answers.json`. That file is git-ignored.
+- `lab/make_lab.py` writes the three original challenges (`lab-01`..`lab-03`).
+- `lab/make_dataset.py` writes 40 challenges (`lab-04`..`lab-43`) at three difficulties: one encoding layer, a substitution or single-byte XOR with an unknown key, and three stacked layers. Output is deterministic and each chain is round-trip checked.
+- Both write answers into `lab/answers.json`, which is git-ignored and must not be published.
+- Category-specific isolated environments (pwn, web, forensics images) are not built yet. All current challenges run in the same `ubuntu:24.04` sandbox.
 
 ## Architecture
 

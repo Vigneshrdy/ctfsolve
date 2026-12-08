@@ -180,3 +180,91 @@ Live quota spent, approximately: smoke 20k billed + matrix 21k + 381k + 458k = a
 - Larger benchmark (30–50 challenges, multiple reps): needs more authorized challenges and a decision on subscription quota use.
 - Claude resume vs stateless with more trials, and Codex with a higher budget: needs approval to spend more quota.
 - Codex fixed overhead: no reduction found. Worth asking OpenAI or testing other feature flags.
+
+---
+
+# Phase 3: infrastructure, dataset, config wizard, benchmark plan
+
+Status: **infrastructure built and deterministically tested. No live model calls in this phase.** Tests: **75/75 pass** (62 prior, 13 new in `tests/test_phase3.py`). Repo: private GitHub, 11 commits before this phase.
+
+## Changes
+
+| Area | Change |
+|---|---|
+| Dataset | `lab/make_dataset.py`: 40 challenges `lab-04`..`lab-43`. Deterministic, own flags, known solutions. Difficulty 1 (12): one encoding (base64, hex, base32, rot13, reversed). Difficulty 2 (15): caesar shift or single-byte XOR + hex, prefix `CTF{` is the only hint. Difficulty 3 (13): three stacked layers. Each chain is round-trip checked before writing. Categories: `misc` and `crypto`. |
+| Answers | `make_lab.py` and `make_dataset.py` now merge into `lab/answers.json` instead of overwriting it. The file is git-ignored. |
+| Seeding | `seed.py` loads everything listed in `answers.json`. 43 challenges now on the lab CTFd. Second run reports all 43 as existing (idempotent). |
+| Config wizard | `ctfsolve init`: writes a run config. Stores only the **name** of the token env var. Refuses non-local hosts without `--allow-remote`, non-http(s) URLs, token-looking names, network other than `none`, and overwrite without `--force`. |
+| Detect | `ctfsolve detect`: CLI versions and login state. No account identifiers. |
+| Run target | `ctfsolve run` reads the CTFd URL and token env name from the wizard config when flags are omitted. |
+| Benchmark | `bench.py`: `--estimate` (no calls), `--resume DIR`, `--status DIR`, `--challenges`. A failing trial is recorded as `error` and the run continues. `trials.jsonl` is appended per trial, so a crash keeps finished work. Rows record the reported model IDs (Claude: real ID; Codex: not exposed) and CLI versions. Summary adds `reasoning` and `errors` columns. |
+| Lab config | `lab/config.lab.json` default rung is `claude-cli`, `stateless`. |
+| Tests | `tests/test_phase3.py` (13): wizard refusals and loadable output, dataset determinism and difficulty split, answer merge, error isolation and resume, estimate math. |
+| Docs | `README.md` covers init, detect, run, bench, dataset, and the missing environments. |
+
+## Telemetry separation (already in place; now surfaced)
+
+Telemetry keeps input (uncached), cached read, cache write, output, and reasoning as separate fields. The budget meter counts input + cached + cache write + output, and does not count reasoning separately. Reported `cli_reported_api_equiv_usd` is an API-equivalent value. It is **not** a subscription charge and not a billed amount. The subscription meter has not been checked against our numbers.
+
+## Model and CLI recording
+
+- Claude: model ID is taken from the CLI's `modelUsage` key and stored per trial. Not yet verified across runs.
+- Codex: the CLI does not expose the model name in its JSON events. The record says `codex-default`, which is a label we set, not an observed ID. Treat as unknown.
+- CLI versions are recorded per run (`env.json`) and per trial (`cli_versions`).
+
+## Codex fixed-overhead investigation (no new calls spent)
+
+- Measured earlier: about 21.6k–28k input tokens per call for a minimal prompt, before any challenge content.
+- `--ignore-user-config` raised input tokens rather than lowering them, so the default invocation was kept.
+- Both Codex modes ran with the shell tool disabled. `backend_tool_calls` was 0 in all trials.
+- No reduction found without changing the user's auth or config. Not pursued further. Do not bypass provider restrictions to lower this.
+
+## Missing `ctfctl` and `search-writeups.sh` (needs your decision)
+
+- `ctfctl` is not on this machine. No code found outside the skill text. `search-writeups.sh` has no file (only `SKILL.md` exists under `ctf-triage/`).
+- Neither is used by this repo. The references are in your **global** skills under `~/.claude/skills`, not in this repo:
+  - `ctf-tool-selection/SKILL.md:8` — `ctfctl doctor`
+  - `ctf-triage/SKILL.md:13` — `scripts/search-writeups.sh`
+  - `ctf-writeup-retrieval/SKILL.md:8` — `ctfctl search`
+  - `ctf-event-context/SKILL.md:8` — `ctfctl event status`
+  - `ctf-orchestrator/SKILL.md:10-12`, `references/cards.md:4` — `ctfctl event/triage/search/solve`
+  - `ctf-artifact-triage/SKILL.md:12` — `ctfctl triage`
+- Not fixed. Building a stand-in `ctfctl` would invent an unspecified tool. Editing global skills affects every project. Options: (a) remove or mark these references as not installed, or (b) provide the real `ctfctl` source if it exists somewhere else.
+
+## Benchmark plan for approval (NOT run)
+
+Dry-run output, `bench.py --estimate` (all 43 challenges):
+
+| Plan | Trials | Expected billed tokens | Hard cap (trials × max_tokens 150k) |
+|---|---|---|---|
+| claude-stateless, all 43 | 43 | ~287k | 6.45M |
+| claude-stateless + claude-resume, all 43 | 86 | ~587k | 12.9M |
+| codex-stateless, all 43 (optional) | 43 | ~5.5M at the measured 127k/solve (estimate only) | 6.45M |
+
+- "Expected" = trials × mean of the earlier measured trials. Those were all on the easy 3 challenges, so harder difficulties will probably cost more. Treat as a floor.
+- "Hard cap" = the budget ceiling per trial. It is a bound, not a prediction.
+- Billed tokens here include cache reads. Subscription meters count differently and have not been measured against these numbers.
+
+Recommended order, pending approval:
+1. **Pilot:** 9 challenges (3 per difficulty), `claude-stateless`, one rep. Expected ~tens of k billed tokens; hard cap 1.35M. Check solve rate by difficulty before going further.
+2. **Full:** 43 challenges, `claude-stateless` plus `claude-resume` only if the pilot shows a meaningful gap.
+3. Codex runs only if you want that comparison; they are roughly 19× more expensive per solve on the easy set.
+
+## Category-specific environments (not built)
+
+The plan is one sandbox image per category: pwn (gdb, pwntools), web (a local vulnerable service on an internal network), forensics (binwalk, volatility), crypto (python libs). None is built. The dataset above uses only the existing `ubuntu:24.04` image, and difficulty 2 and 3 do not need extra tools. Building images needs your go-ahead, since they add disk and build time.
+
+## Limitations
+
+1. Dataset challenges are generated encodings and simple ciphers. They are not realistic CTF challenges. Results will not transfer directly to real categories.
+2. Difficulty bands are hand-chosen and not calibrated against human solve times.
+3. No statistical tests. Plan uses n=1 per challenge; a meaningful comparison needs more reps.
+4. Codex model ID is not observed (see above).
+5. Subscription usage is not measured. All token numbers are reported by the CLIs, not by the subscription.
+6. The wizard only validates the config. It does not test connectivity or the token (run `ctfsolve run` for that).
+
+## Not done in this phase
+
+- Live runs of any kind (by request).
+- Category-specific environments.
+- Fixes to global `ctfctl` / `search-writeups.sh` references (needs decision).
