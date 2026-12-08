@@ -58,6 +58,8 @@ def solve(*, meta: ChallengeMeta, ladder: Ladder, toolbox: ToolBox, meter: Meter
     messages: list[dict] = [{"role": "user", "content": [{"type": "text", "text":
         f"Begin. Files: {files}. Connection: {meta.connection or 'none'}."}]}]
     sha_by_id: dict[str, str] = {}
+    tool_turns = 0
+    gate_used = False
 
     while True:
         reason = meter.stop_reason()
@@ -82,9 +84,16 @@ def solve(*, meta: ChallengeMeta, ladder: Ladder, toolbox: ToolBox, meter: Meter
 
         if not turn.tool_calls:
             if "GIVE_UP" in turn.text.upper():
+                # Give-up is accepted only after one tool attempt, and the gate fires once.
+                if tool_turns == 0 and not gate_used:
+                    gate_used = True
+                    messages.append({"role": "user", "content": [{"type": "text", "text":
+                        "GIVE_UP is not accepted before a tool attempt. Use a tool now."}]})
+                    continue
                 return Outcome("gave_up", turn.text.strip()[:300])
             return Outcome("no_action", turn.text.strip()[:300])
 
+        tool_turns += 1
         results: list[dict] = []
         new_info = False
         for tc in turn.tool_calls:

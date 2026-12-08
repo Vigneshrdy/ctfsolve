@@ -1,6 +1,7 @@
 """Phase 4 regression tests: platform-id runtime map, and harness fixes (one section per fix)."""
 
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -8,12 +9,23 @@ from pathlib import Path
 from unittest import mock
 
 from ctfsolve import cli_backends
+from ctfsolve.adapter import FakeAdapter
+from ctfsolve.blobs import Blobs
+from ctfsolve.budget import Limits, Meter
+from ctfsolve.ladder import Ladder, Rung
 from ctfsolve.meta import ChallengeMeta
+from ctfsolve.models import ScriptedProvider, ToolCall, Turn, Usage
 from ctfsolve.platform_ids import read_map, write_map
+from ctfsolve.sandbox import ExecResult
+from ctfsolve.solver import solve
+from ctfsolve.store import Store
+from ctfsolve.tools import ToolBox
+from ctfsolve.verify import Verifier
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
 MSGS = [{"role": "user", "content": [{"type": "text", "text": "Begin."}]}]
+FLAG_RE = re.compile(r"CTF\{[^{}\s]+\}")
 
 
 class PlatformIdTest(unittest.TestCase):
@@ -67,6 +79,64 @@ class ActionProtocolTest(unittest.TestCase):
         self.assertIn("SYS", prompt)
         self.assertIn("no native tools", prompt)
         self.assertIn("bash", prompt)
+
+
+class ScriptedSandbox:
+    def __init__(self):
+        self.cmds = []
+
+    def exec(self, cmd, timeout_s=60):
+        self.cmds.append(cmd)
+        return ExecResult(0, b"ok\n", False, False)
+
+
+class GiveUpGateTest(unittest.TestCase):
+    """Fix 2: GIVE_UP before any tool attempt is rejected once, so the model has to try a tool first."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.blobs = Blobs(self.root / "blobs")
+        self.store = Store(self.root / "state.sqlite")
+        self.store.upsert_challenge("c1", "t", "misc", "running")
+        self.meta = ChallengeMeta(id="c1", name="t", category="misc", description="d", files=(), dir=self.root)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_solve(self, turns):
+        sb = ScriptedSandbox()
+        verifier = Verifier(self.store, FakeAdapter({"c1": "CTF{x}"}), FLAG_RE, self.root / "work")
+        tb = ToolBox(cid="c1", sandbox=sb, blobs=self.blobs, store=self.store, verifier=verifier,
+                     flag_re=FLAG_RE, candidates_path=self.root / "work" / "candidates.jsonl", skill_path=None)
+        provider = ScriptedProvider(turns)
+        out = solve(meta=self.meta, ladder=Ladder([Rung("r0", "scripted", "m")]), toolbox=tb,
+                    meter=Meter(Limits(max_turns=10, max_tokens=10**6), {}), store=self.store,
+                    provider_for=lambda rung: provider, flag_format="CTF", compact_after=0)
+        return out, provider
+
+    def bash(self, cid="t1"):
+        return Turn("", (ToolCall(cid, "bash", {"cmd": "ls"}),), Usage(input=1, output=1), "scripted")
+
+    def give_up(self, text="GIVE_UP: no idea"):
+        return Turn(text, (), Usage(input=1, output=1), "scripted")
+
+    def test_give_up_before_any_tool_is_rejected_and_model_gets_another_turn(self):
+        out, provider = self.run_solve([self.give_up(), self.bash(), self.give_up("GIVE_UP: done")])
+        self.assertEqual(out.status, "gave_up")
+        self.assertEqual(len(provider.requests), 3)
+        # the second request carries the rejection: user, assistant GIVE_UP, user gate message
+        self.assertEqual(provider.requests[1]["n_messages"], 3)
+
+    def test_give_up_after_a_tool_attempt_is_accepted_immediately(self):
+        out, provider = self.run_solve([self.bash(), self.give_up("GIVE_UP: stuck")])
+        self.assertEqual(out.status, "gave_up")
+        self.assertEqual(len(provider.requests), 2)
+
+    def test_gate_fires_once_so_a_repeated_give_up_is_accepted(self):
+        out, provider = self.run_solve([self.give_up(), self.give_up("GIVE_UP: again")])
+        self.assertEqual(out.status, "gave_up")
+        self.assertEqual(len(provider.requests), 2)
 
 
 if __name__ == "__main__":
