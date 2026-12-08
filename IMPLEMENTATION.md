@@ -513,3 +513,82 @@ Recommended order: **reverse and crypto first**, because they need only `python3
 - Sandbox image change (decision needed).
 - Per-fix ablation pilots (would cost ~150k each).
 - Fixtures other than the encoding set (proposed only).
+
+## Phase 5: Kali sandbox, budget fairness, audit, offline fixtures
+
+### Sandbox migration (measured)
+- Base: `kalilinux/kali-rolling@sha256:007d88a0c53beea522372fcb259cf07e2134e1fbeb10ac5dcfdaf2b56a3ee8cd` (pulled 2026-12-08).
+- Built image: `ctfsolve-sandbox:kali-2026.1`, ID `sha256:765c0e745772f8847faa579d136830bf16665f77a651f5dc2f6eed85f808390d`.
+- Explicit packages: `python3`, `xxd`, `openssl`, `file`, `binutils`, `bsdextrautils`, `unzip`. Full list with versions: `sandbox/packages.lock.txt` (111 packages). Python 3.14.10, OpenSSL 3.6.5.
+- Same isolation as before: `--network none`, cap-drop ALL, no-new-privileges, read-only root, tmpfs /tmp, memory/CPU/pid limits, only the workspace mounted.
+- Smoke tests (`tests/test_sandbox_deps.py`) pass for each tool. The `command_not_found` failures from Phase 4 are gone: 0 in both pilots.
+- Environment note: the shell's `DOCKER_HOST` pointed at a stale rootless Podman socket. Docker worked via `/var/run/docker.sock`. Not changed in the user's profile.
+
+### Budget allocation (fixed)
+- Old: each trial capped at `min(configured cap, pilot remainder)`. The first trial could take the whole pool.
+- New: `pilot_limit` gives each trial a fair share, `remaining // trials_left`, capped by the configured limit. Unused budget rolls forward.
+- Recorded per trial: `token_limit` and `overshoot` (billed − cap, the final call's excess). The meter checks after each turn, so overshoot cannot be avoided without predicting the next call's size. It is kept and reported.
+- Regression tests: `tests/test_phase5.py`.
+
+### Execution audit
+- `ctfsolve/audit.py`: one JSONL record per sandbox command, written to `work/<cid>/audit.jsonl` (git-ignored). Fields: UTC timestamp, duration_ms, exit_code, timed_out, truncated, reason (ok | nonzero_exit | command_not_found | timeout | output_capped), command sha256 prefix, redacted command (≤400 chars). Plus a `run_end` record with the solver status.
+- Redaction masks `*_TOKEN=`, `*_SECRET=`, `*_PASS*=`, `*_KEY=` style assignments, bearer and X-API-Key headers, and flag-shaped strings. A bug (`PASS=` not matched) was caught by a test and fixed before the pilots.
+- Raw stdout is not logged; it stays in the blob store as before.
+
+### Regression tests added
+- GIVE_UP gate, budget stop mid-solve, and tool logging: already in `test_phase4.py` (unchanged).
+- Missing dependencies: `test_sandbox_deps.py`.
+- Cache accounting (Claude cache read/write map to usage, each billed once; reasoning not billed) and session isolation (a second provider never resumes the first session; resume sends only new messages): `tests/test_cache_session.py`.
+- Budget fair share and overshoot: `tests/test_phase5.py`.
+- Suite: 117 tests, all passing (Docker tests included, run against the Kali image).
+
+### Pilots (same nine challenges, claude-haiku-5-5, 150k pilot-wide budget, fair share per trial, one run each)
+Challenges: lab-06, 08, 09, 17, 20, 27, 31, 32, 34. Config: `lab/config.bench.nocompact.json` (`compact_after: 0`) for the mode comparison.
+
+| Run | Solved | Termination | Billed | Output | Cache read | Cache write | API-equiv $ | Mean wall | Bash exit≠0 |
+|---|---|---|---|---|---|---|---|---|---|
+| stateless, no compaction | 8/9 | 8 solved, 1 budget (lab-32) | 132,587 | 15,788 | 76,384 | 40,315 | 0.0167 | 18.1 s | 0 of 21 |
+| resume, no compaction | 7/9 | 7 solved, 2 budget (lab-09, lab-32) | 132,483 | 13,372 | 95,897 | 23,132 | 0.0123 | 17.2 s | 1 of 24 (nonzero) |
+| stateless, compaction (block 8) | 8/9 | 8 solved, 1 budget (lab-32) | 135,377 | 14,917 | 78,841 | 41,519 | 0.0166 | 23.7 s | 1 of 21 (nonzero) |
+
+Per-trial rows: `data/bench/p5-*/trials.csv` (git-ignored). Summaries: `summary.csv` in each directory.
+
+Per-trial detail for the no-compaction pair:
+
+| Challenge | Stateless | Resume |
+|---|---|---|
+| lab-06 | solved, 10,452 | solved, 6,628 |
+| lab-08 | solved, 6,273 | solved, 6,479 |
+| lab-09 | solved, 6,664 | budget, 22,594 (cap 19,556, overshoot 3,038) |
+| lab-17 | solved, 9,565 | solved, 9,738 |
+| lab-20 | solved, 6,893 | solved, 4,301 |
+| lab-27 | solved, 15,847 | solved, 23,688 |
+| lab-31 | solved, 19,058 | solved, 9,955 |
+| lab-32 | budget, 41,381 (cap 37,624, overshoot 3,757) | budget, 34,425 (cap 33,308, overshoot 1,117) |
+| lab-34 | solved, 16,454 | solved, 14,675 |
+
+### Interpretation (limits stated)
+- Stateless vs resume: solve rate differs by one challenge (lab-09) out of nine, one run each. Not significant.
+- Resume reads more from cache (81% of cache-eligible input vs 65%). Billed totals are almost identical. Resume is cheaper in API-equivalent cost ($0.0123 vs $0.0167), but that figure is the CLI's estimate.
+- Both arms hit the cap on lab-32. The cap was a fair share of the remainder, so this measures a per-trial allocation limit, not capability.
+- Compaction (stateless, block 8): no measurable effect on solve rate, billed total, or cost at n=9. Wall time was higher in this run (23.7 s vs 18.1 s), which is within the spread seen across runs. The one nonzero exit is a single bash call.
+- Subscription consumption: not measured. API-equivalent cost is not subscription usage.
+
+### Limitations
+- n=9, one repetition per arm. No confidence intervals.
+- Tool-call and exit-code counts come from the audit log, which only exists for runs after commit `2f52a1e`. The two no-compaction pilots and the compaction pilot all post-date it.
+- Overshoot is unavoidable with a post-turn meter. Only reported.
+- Fixtures below are not yet tested against a model.
+
+### Offline fixtures (built, not yet benchmarked)
+- `fixtures/build.py` writes four deterministic, self-authored challenges into `fixtures/challenges/` (no flags or answers in them): `fx-crypto-01` (repeating-key XOR), `fx-crypto-02` (RSA e=3, small message), `fx-rev-01` (table-driven key checker, Python), `fx-rev-02` (stack-VM bytecode, Python).
+- Expected flags live only in `fixtures/evaluator/answers.json` (git-ignored, regenerated by `build.py`).
+- `fixtures/solve_ref.py` holds reference solvers that read only challenge files. All four recover the flag (`tests/test_fixtures.py`). These are verification tools, not model inputs.
+- Not yet covered: forensics, web, pwn. No compiled binaries (no compiler in the sandbox image).
+
+### Outstanding issues
+- Kali image: `python3`, `openssl`, etc. are pinned by version in `packages.lock.txt`, but the base digest is the only pin on the image itself. Rebuilds with the same digest can still pull newer packages from apt. Pin apt snapshot if strict reproducibility is needed.
+- `ClaudeCLIProvider` creates a scratch directory per provider and never removes it (ResourceWarning in tests).
+- Commands are recorded in the audit log now, so the Phase 4 "command text not stored" issue is resolved for pilots after this phase.
+- Global `ctfctl` / `search-writeups.sh` references still pending a decision. Not touched.
+- Full 43-challenge benchmark not run (per request).
