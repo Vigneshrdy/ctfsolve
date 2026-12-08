@@ -5,7 +5,7 @@
   "skills_root": "/home/headcracked/.claude/skills",
   "sandbox": {"image": "ubuntu:24.04", "network": "none", "memory": "512m", "cpus": "1", "pids": 128},
   "rungs": [
-    {"name": "r0", "provider": "anthropic", "model": ""}
+    {"name": "r0", "provider": "claude-cli", "model": "", "session": "stateless"}
   ],
   "stall_turns": 6,
   "compact_after": 6,
