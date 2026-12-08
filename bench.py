@@ -72,20 +72,29 @@ class PilotBudgetExhausted(Exception):
     """Raised before a trial starts when the pilot-wide token budget is spent. Not recorded as a trial."""
 
 
-def pilot_limit(base_max: int, budget_total: int | None, spent: int) -> int:
-    """Per-trial token cap: the configured cap, or the pilot-wide remainder if that is smaller."""
+def overshoot(totals: dict, limit: int) -> int:
+    """Billed tokens past the trial cap. The meter checks after each turn, so this is the final call's excess."""
+    return max(0, sum(totals.get(k, 0) for k in BILLED) - limit)
+
+
+def pilot_limit(base_max: int, budget_total: int | None, spent: int, trials_left: int = 1) -> int:
+    """Per-trial token cap: the configured cap, or a fair share of the pilot-wide remainder.
+
+    The share is remaining / trials_left, so an early trial cannot take the whole pool and unused
+    tokens roll forward to later trials. A trial can still overshoot by its final call (see overshoot).
+    """
     if budget_total is None:
         return base_max
     remaining = budget_total - spent
     if remaining <= 0:
         raise PilotBudgetExhausted(f"pilot budget {budget_total} spent ({spent}); completed trials kept")
-    return min(base_max, remaining)
+    return max(1, min(base_max, remaining // max(1, trials_left)))
 
 
 TRIAL_FIELDS = [
     "config", "challenge", "rep", "difficulty", "category", "status", "detail", "wall_s", "model_calls",
     "tool_calls", "repeated_tool_calls", "input_uncached", "cached_read", "cache_write", "output",
-    "reasoning", "billed", "token_limit", "models",
+    "reasoning", "billed", "token_limit", "overshoot", "models",
 ]
 
 
@@ -288,7 +297,8 @@ def main() -> int:
 
     def run_one(config_name: str, cid: str, rep: int) -> dict:
         spent = sum(r.get("totals", {}).get(k, 0) for r in read_rows(out) for k in BILLED)
-        limit = pilot_limit(base.limits.max_tokens, args.budget_total, spent)
+        left = max(1, len(plan) - len(read_rows(out)))  # trials not yet recorded, this one included
+        limit = pilot_limit(base.limits.max_tokens, args.budget_total, spent, left)
         seed.reset_lab()
         seed.main()
         meta = ChallengeMeta.load(LAB / cid / "challenge.json",  # ids are re-read after each seed
@@ -303,6 +313,7 @@ def main() -> int:
                 "difficulty": raw.get("difficulty", 1), "category": meta.category,
                 "escalations": report["escalations"], "budget_stop": report["budget_stop"],
                 "totals": report["totals"], "detail": report["detail"], "token_limit": limit,
+                "overshoot": overshoot(report["totals"], limit),
                 "models": models_used(trial / "state.sqlite"),
                 "cli_versions": {k: cli.get(k, {}).get("version") for k in ("claude", "codex")}}
 
