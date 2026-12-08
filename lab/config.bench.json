@@ -7,6 +7,7 @@
   "rungs": [{"name": "r0", "provider": "claude-cli", "model": "", "session": "stateless"}],
   "stall_turns": 6,
   "compact_after": 6,
+  "compact_block": 8,
   "prompt_cache": true,
   "shape_outputs": true,
   "dedupe_repeats": true,
