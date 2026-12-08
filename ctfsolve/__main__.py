@@ -145,10 +145,16 @@ def main(argv: list[str] | None = None) -> int:
     cs.add_argument("--out", type=Path, default=Path("runtime/ctf"))
     cs.add_argument("--fixtures", type=Path, default=Path("fixtures"), help="offline fixtures to include")
     cs.add_argument("--no-fixtures", dest="fixtures", action="store_const", const=None)
+    ci = col_sub.add_parser("inventory", help="read-only review of the folders the import skipped")
+    ci.add_argument("--root", type=Path, required=True, help="collection folder (read only)")
+    ci.add_argument("--out", type=Path, default=Path("runtime/ctf"), help="reads manifest.json, writes loose_inventory.json")
     cp = col_sub.add_parser("publish", help="create the importable challenges on a local CTFd")
     cp.add_argument("--out", type=Path, default=Path("runtime/ctf"))
     cp.add_argument("--ctfd-url", default="http://127.0.0.1:8000")
     cp.add_argument("--token-env", default="CTFD_TOKEN")
+
+    rep = sub.add_parser("report", help="write a static offline HTML report (reads artifacts only)")
+    rep.add_argument("--out", type=Path, default=Path("runtime/report"))
 
     init = sub.add_parser("init", help="write a run config for one CTFd target")
     init.add_argument("--out", default="ctfsolve.json")
@@ -177,9 +183,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(detect(), indent=2))
         return 0
     if args.cmd == "collection":
+        if args.action == "inventory":
+            from .loose_inventory import run
+            return run(args.root, args.out)
         return cmd_collection_scan(args) if args.action == "scan" else cmd_collection_publish(args)
     if args.cmd == "instance":
         return cmd_instance(args)
+    if args.cmd == "report":
+        from .report import build
+        print(f"wrote {build(args.out)}")
+        return 0
     return cmd_run(args)
 
 
