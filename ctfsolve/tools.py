@@ -79,6 +79,15 @@ class ToolBox:
         return SCHEMAS + ([SKILL_SCHEMA] if self.skill_path else [])
 
     def call(self, name: str, args: dict) -> ToolResult:
+        """Dispatch and record every call. bash also records its own row (with repeat detection)."""
+        r = self._dispatch(name, args)
+        if name != "bash":  # bash rows come from _bash, which knows whether the call was a repeat
+            sig = hashlib.sha256(json.dumps([name, args], sort_keys=True, default=str).encode()).hexdigest()
+            self.store.record_tool(self.cid, name, sig, r.sha, len(r.text), 1 if r.is_error else 0,
+                                   is_repeat=False)
+        return r
+
+    def _dispatch(self, name: str, args: dict) -> ToolResult:
         if name == "bash":
             return self._bash(args)
         if name == "read_output":

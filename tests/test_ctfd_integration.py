@@ -91,7 +91,7 @@ class CTFdIntegrationTest(unittest.TestCase):
         report = run_challenge(meta, self.cfg, self.adapter, provider_for=lambda rung: provider)
         # Accept "solved" on a fresh platform, or "already solved" from an earlier run of this suite.
         self.assertEqual(report["status"], "solved")
-        self.assertEqual(report["totals"]["tool_calls"], 1)
+        self.assertEqual(report["totals"]["tool_calls"], 2)  # bash + submit_flag: every call is recorded
 
 
 if __name__ == "__main__":

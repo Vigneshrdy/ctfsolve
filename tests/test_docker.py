@@ -132,7 +132,7 @@ class EndToEndTest(unittest.TestCase):
         report, adapter, _ = self.run_with("lab-01", turns, {"lab-01": flag})
         self.assertEqual(report["status"], "solved")
         self.assertEqual(report["totals"]["model_calls"], 2)
-        self.assertEqual(report["totals"]["tool_calls"], 1)
+        self.assertEqual(report["totals"]["tool_calls"], 2)  # bash + submit_flag: every call is recorded
         self.assertEqual(adapter.submissions, [(PLATFORM["lab-01"], flag)])
         flags = (self.tmp / "work" / "lab-01" / "flags.jsonl").read_text()
         self.assertIn(flag, flags)

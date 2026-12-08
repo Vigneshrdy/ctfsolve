@@ -139,5 +139,24 @@ class GiveUpGateTest(unittest.TestCase):
         self.assertEqual(len(provider.requests), 2)
 
 
+class ToolLoggingTest(unittest.TestCase):
+    """Fix 3: every tool call is recorded. Before this, tool_run held only bash, so non-bash turns went unseen."""
+
+    def test_every_tool_call_is_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            store = Store(root / "state.sqlite")
+            store.upsert_challenge("c1", "t", "misc", "running")
+            verifier = Verifier(store, FakeAdapter({"c1": "CTF{x}"}), FLAG_RE, root / "work")
+            tb = ToolBox(cid="c1", sandbox=ScriptedSandbox(), blobs=Blobs(root / "blobs"), store=store,
+                         verifier=verifier, flag_re=FLAG_RE, candidates_path=root / "work" / "c.jsonl",
+                         skill_path=None)
+            tb.call("bash", {"cmd": "ls"})
+            tb.call("add_fact", {"kind": "finding", "summary": "listing read"})
+            tb.call("submit_flag", {"flag": "CTF{wrong_1}"})
+            names = [r[0] for r in store.db.execute("SELECT name FROM tool_run ORDER BY id")]
+            self.assertEqual(names, ["bash", "add_fact", "submit_flag"])
+
+
 if __name__ == "__main__":
     unittest.main()
