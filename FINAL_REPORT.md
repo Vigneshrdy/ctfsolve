@@ -61,7 +61,8 @@ Phases 7–9 (listed for push):
 - `fa4a6f8` add up, down, backup, restore, clean and test scripts
 - `0398681` add static local report viewer
 - `7a38159` record phases 7-9 in implementation notes
-- this report: committed after `7a38159` as its own commit
+- `7fc824d` add final report for phases 7-9
+- `9cf4425` use an obvious placeholder for the planted test token (see section 11, item 15)
 
 ## 5. Challenge collection statistics (`~/ctf`)
 
@@ -147,6 +148,7 @@ Open review item, verified not present in current data: a flag could leak via no
 11. **Loose folders.** 31 not imported. Recovery needs per-folder decisions.
 12. **Per-team handouts.** 17 records' flags are tied to the recorded copy; another team's download will not validate.
 13. **Earlier trial rows** lack an `outcome` field.
+15. **Gitleaks finding in history.** Commit `039868149e` (report module) contains a planted, synthetic test token (`ctfd_tok_planted_987654`). It matches no real credential: checked against the lab admin token and the stored player tokens. It was pushed to origin before the scan result gated the push (my mistake: the scan ran after the push in the same command chain). Replaced in `9cf4425`. The history was NOT rewritten; doing so needs your approval because it force-pushes.
 14. **Benchmark account** not created on the live lab (it is created on the first `--confirm` run). Reset does not remove it; a DB wipe makes the stored token stale, and the code now recreates it.
 
 ## 12. Installation, startup and usage
