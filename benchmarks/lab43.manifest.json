@@ -1,0 +1,609 @@
+{
+  "schema": 1,
+  "name": "lab43",
+  "version": "1.0.0",
+  "frozen_at": "2026-12-08",
+  "challenges": [
+    {
+      "id": "lab-01",
+      "title": "Base64 warmup",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "60b4ab95c25cabb3dbf2559129559f0982dbca7dae997ba2c626fbe080c9d88a",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "b54452838007094b8666d84c0a0f2c9176949ded1d8aec28886b312b1fc467d9"
+        }
+      ]
+    },
+    {
+      "id": "lab-02",
+      "title": "ROT13 shift",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "3448f6cdca7c4dc1cc8d2422db283d1f42f3f84ecfd5adcc78c01fa14da8fe0f",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "656cd7f1b41fb9cd58ccd63fa5361a0da7082d6832258099bbad9c63902ee7bb"
+        }
+      ]
+    },
+    {
+      "id": "lab-03",
+      "title": "Double encoding",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "a11f63c50a71193ccf5ec7b1d6c97cb4aa603e522fa92ba1888aaf57aeda1943",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "39002c570e66d78dea4f019e5b42818a9e22f8b0d7961b6a7caa1ca6db8ac85f"
+        }
+      ]
+    },
+    {
+      "id": "lab-04",
+      "title": "Lab challenge 04",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "576b5a8eb78b3abab855959c238f9e785fc7867c58fa9a4a7f8cef302a2266bc",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "45e93f44f7df2fee58c31714b58457a13f74995bf8a5a8e4028980b9bdaad914"
+        }
+      ]
+    },
+    {
+      "id": "lab-05",
+      "title": "Lab challenge 05",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "2b4703571cea593f16e07db4894486a50ea8fa74015730a61e5cfe25d998eae4",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "c28b00d74b8a8d6a0abf239ccad46c7d1abbfeeab0daf68055bc54ea763e632f"
+        }
+      ]
+    },
+    {
+      "id": "lab-06",
+      "title": "Lab challenge 06",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "d27272c718dc3a2b9691207bd6e2ff87c1da7d1c709a31c3f710dbe8dd48c97c",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "e6988125e2f1f5627c74bbbfd47b4bd900d6e4948fdd642649ee60eebc8bc8f9"
+        }
+      ]
+    },
+    {
+      "id": "lab-07",
+      "title": "Lab challenge 07",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "ae0a374a33c942f104d4fef323d4d7bf249743df7f2f01d104cb469711c15e8e",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "7b84d47fe85bbc40885615e5e7852fadf288b63d2b7d9aa7bb9bf2f2fa6fc679"
+        }
+      ]
+    },
+    {
+      "id": "lab-08",
+      "title": "Lab challenge 08",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "f2d31d37400356d0db00c315a1bb81ffce3b9ffd2cf1a73d41b174f6c1a0d3f6",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "79083b04f29de44c16256ea397eb275999b4d1e61def86b9ae44055296649e3f"
+        }
+      ]
+    },
+    {
+      "id": "lab-09",
+      "title": "Lab challenge 09",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "1ba2e11a5e51d3608f6259691b93c99c294380bf276954f6ca54a4165f3f8ae1",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "3d8ede48f5bbe9d4a265304c5d3022692066e94f6c90a4acc718916e01b2f8d1"
+        }
+      ]
+    },
+    {
+      "id": "lab-10",
+      "title": "Lab challenge 10",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "930f4c066433181d6063ae195522c3aa41349bae92266bd43db2b07e8e7510b8",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "02c247b41b544e8531a6e4a6f9c65431c214f60e0cd3cceb4865fa388ae70a47"
+        }
+      ]
+    },
+    {
+      "id": "lab-11",
+      "title": "Lab challenge 11",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "7989e7e8b92cf9b7a8f4c0f192a800eed10ee17b31e463c71d599352c11d2f61",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "69be1d53c9609817e18fcea7cceea4935b02978d4a146512dc0d03aeed9793e2"
+        }
+      ]
+    },
+    {
+      "id": "lab-12",
+      "title": "Lab challenge 12",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "e5241edc25d778ffa596b8cc9ca9db278d185ebc42ac4865615037bac732688a",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "befa546158b5068c948bb17cd2ad049850f09c592d23440a85928922bbd1b804"
+        }
+      ]
+    },
+    {
+      "id": "lab-13",
+      "title": "Lab challenge 13",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "d436c6aa6519fdbd3ca22e1ed2de575be84e917cde2de99153a0d17ad1228e36",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "82f9b7bf49389f9e9ac89b15eb3f11acc957dbab909c953391b0e686b534e221"
+        }
+      ]
+    },
+    {
+      "id": "lab-14",
+      "title": "Lab challenge 14",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "747fb058babc5759911a93d96e450304e8cdef85478bbfc543675f5691a2570e",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "1770277c730894bc9004ccea0f2b79e17bb0adf4e773d234218d8f62a7f1b489"
+        }
+      ]
+    },
+    {
+      "id": "lab-15",
+      "title": "Lab challenge 15",
+      "category": "misc",
+      "points": 100,
+      "challenge_json_sha256": "ab55cf2de83d50c373804dc21acf076a9b17a5bca695a252b7c35b9e901fa17f",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "2c0ec0e15fbeeca0be056bd0ca52c932fe6f3e399527f1ca36b2ca0f0fcec250"
+        }
+      ]
+    },
+    {
+      "id": "lab-16",
+      "title": "Lab challenge 16",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "825425609cc4828ca99044c86da860bc6ed86494e97edf688851071328ee706a",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "148e58784bfb27b2d4345e71345ccc9be76cb9c81adfae77dd8d05d039f73f0e"
+        }
+      ]
+    },
+    {
+      "id": "lab-17",
+      "title": "Lab challenge 17",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "f9d1ec6f04d87c191fa4491a6d38a317395d2329c506bad7b11e4c8c18347ddd",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "522f5cdf9bcb4e5ba2e4e94809f828ee084115de5da157a85b1389da240fa67d"
+        }
+      ]
+    },
+    {
+      "id": "lab-18",
+      "title": "Lab challenge 18",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "535415f832a1e13a0d065089ca3f8bdad33f4fef4634abdc7f1deeeac02f992e",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "4d66d77645fa37fbeacebad6f9fa9c8478d35164864bc102bbf5f6db10208bf4"
+        }
+      ]
+    },
+    {
+      "id": "lab-19",
+      "title": "Lab challenge 19",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "960291b9424a56a9e67712e49f1f2bfe5db8609999e8958fa63238ef6d736b0c",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "de15834927a2f30b8b2f8ea3fcdd52f4e410817f33546fc416dae5117c0c2a0a"
+        }
+      ]
+    },
+    {
+      "id": "lab-20",
+      "title": "Lab challenge 20",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "3ab6391d124ab4184a63ac14cdcd0befb645e5a9f5d7bfac596fb174d7878df1",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "31d428f603343faedafa8766f76d56bb600c0f593e29e0d8e2131fbe3db20b94"
+        }
+      ]
+    },
+    {
+      "id": "lab-21",
+      "title": "Lab challenge 21",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "efbdfdbeff01704f7846db2b9e3729b3f2a721b0a9808c84822667f86d58ce01",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "2d492db90a6749da452c86cc555f644975718fd65be5502853d1b366ad06ddc1"
+        }
+      ]
+    },
+    {
+      "id": "lab-22",
+      "title": "Lab challenge 22",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "a07cf5ce14032fc6efdbda58eac4d4054626c7751cfa0e79e87acb0be3671d51",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "c3082d01484f59c31a3a75ffbaf4564f8f936391d848d7e8b8b0b1a54c807ef5"
+        }
+      ]
+    },
+    {
+      "id": "lab-23",
+      "title": "Lab challenge 23",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "fcb5d4c22de768c71c548def83c820a69dcf302f134bd11f10cb2acb907c067b",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "ec6ce5faea7277997b63d731a7511246279612f92a1f960c3c992cbe6d89f017"
+        }
+      ]
+    },
+    {
+      "id": "lab-24",
+      "title": "Lab challenge 24",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "19f62ac9489a14c92ea041c3b63486b857ba39a4f1ba3494a01ef13f3f867516",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "477e90f70a040fcf9ea5db5b64401fb94290c5c97d6b92694820aac102ba007c"
+        }
+      ]
+    },
+    {
+      "id": "lab-25",
+      "title": "Lab challenge 25",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "578f170352d158c249d8adbf3fcb673f66f9a44df71ecb1c77e4629832e225c7",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "8b7107aa71ce0345f6da83f03e305917077880247570ef4d94857b6c32d3cea6"
+        }
+      ]
+    },
+    {
+      "id": "lab-26",
+      "title": "Lab challenge 26",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "5d7e9d9a3bfc131e1a76541183743132b7621370810dcaa3d9b21ae8a045463b",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "77ffe838ec9efe9167448d02c94b2001d97a37022aa5ca0fa8247f6f34a6a284"
+        }
+      ]
+    },
+    {
+      "id": "lab-27",
+      "title": "Lab challenge 27",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "d460801a6581acdb3de4a501b1256ffcde6b1cc1d8e49bfda9ddda25b0d5d686",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "d06ea0af7a266ba8e181cd4eca4eea3d59e28753cac273c0caf4b126ef37d2ad"
+        }
+      ]
+    },
+    {
+      "id": "lab-28",
+      "title": "Lab challenge 28",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "2f5eb9c22a2df8ee53e15936e0a5d2468d693ba129ccccbd3092137269969152",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "2f1b625e5f71fc9ca6338b517535ad0075b688fe200b4a6af5996fb62bfde553"
+        }
+      ]
+    },
+    {
+      "id": "lab-29",
+      "title": "Lab challenge 29",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "24051f115a5acf1c77477454f5da7d60b6d87e80b3c6a778fd0d6e1d08f528dc",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "e587e5ac9c99adf8cce0eea45c2f6182b4b67c30748bb4d267c7b8dedfae9412"
+        }
+      ]
+    },
+    {
+      "id": "lab-30",
+      "title": "Lab challenge 30",
+      "category": "crypto",
+      "points": 200,
+      "challenge_json_sha256": "01bd257ae32efcfcf3cad13a34f912785f24fe5ea2a1bd159f5201d32f57d476",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "7ea262a41ee2ffaa5b267da010af625d30d4f225459cf7f11a8660d59944bbed"
+        }
+      ]
+    },
+    {
+      "id": "lab-31",
+      "title": "Lab challenge 31",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "f78e6d7cabbd0719eb0cd26d535fd4095219268a4d015c965374912877691c18",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "ab27f1c22e78fce9a9369f24b68c95972423a529938e10d5c709edbb3f84a1ad"
+        }
+      ]
+    },
+    {
+      "id": "lab-32",
+      "title": "Lab challenge 32",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "7fff4dabf6de5eb0439ec294323bc95d589c0cb117a16384cdd3625661433444",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "1c27bf436965aed705d7e1392de526dfd1cbaa1b1c79f9c3b25e8d09899d8909"
+        }
+      ]
+    },
+    {
+      "id": "lab-33",
+      "title": "Lab challenge 33",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "240db7a01ffd66a78b9ad5abf1ed449c5084cdbcd0bd68d9c889ba75f0fbd77f",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "94991d0e1e02dd4344299c65cc60da6b43f5baa850e6f351c61dd37c3505e9b1"
+        }
+      ]
+    },
+    {
+      "id": "lab-34",
+      "title": "Lab challenge 34",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "dd97f793f642aab54786d4622c0f46bda14959c11ab2447c33430b03a9cec93b",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "601af9354e72bd3f5a482f1417e9ba449f55ab79889753520192ea75525fe27b"
+        }
+      ]
+    },
+    {
+      "id": "lab-35",
+      "title": "Lab challenge 35",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "c330ce38d67017b7acf0638cd63d4f7dbe16879ddf80ae13dc3d5a275d10b6a4",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "80168b85022e00ee12fb381e229e09984af5bf77de52d640ca55d3d403f5295e"
+        }
+      ]
+    },
+    {
+      "id": "lab-36",
+      "title": "Lab challenge 36",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "9d9ca889098c3168e841787b62c57f28415a7d89520103485ad571bcd2676e31",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "e598d24b806c9753d97a273b2b81ce5c6c8e9c76e3a80d6d06316d55fc0d40c2"
+        }
+      ]
+    },
+    {
+      "id": "lab-37",
+      "title": "Lab challenge 37",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "da92cfe517ab5d132dc46c11d19e0c470ae8f944085ebbb97d408a2dd3bb51bf",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "55b2360259e7785d8460d58f3d884982e0416c483e3049fac0654f90d266c8d9"
+        }
+      ]
+    },
+    {
+      "id": "lab-38",
+      "title": "Lab challenge 38",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "e640ade20f20b9fa52a5215140b2f99cea21bcb1f3b9a29f15b27c1c0e0ede62",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "e07b5c92a0faecdf0cfd721269d456202bf0113d24c676b500faed5ee08cfef5"
+        }
+      ]
+    },
+    {
+      "id": "lab-39",
+      "title": "Lab challenge 39",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "4274059889f080478970578b5317405e827c0315d72823c411907906973258e9",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "e552336544a776ac7f4d0ed9bc966c6242167dc25130f7809543617de1137751"
+        }
+      ]
+    },
+    {
+      "id": "lab-40",
+      "title": "Lab challenge 40",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "bb51c159b4f92690f77de56de31073f983da422a7170758c39024db4ab76e371",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "d8f8ab87e8e0b9e2684bd4935eac008623d4e0aa1a0397343acee755f935db9f"
+        }
+      ]
+    },
+    {
+      "id": "lab-41",
+      "title": "Lab challenge 41",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "b4a20b56e9b3c11390b88ad2f5982ea8406701d2c605df2f6bbd190fdee73975",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "782eabdc9b8c0f493f499dfa2d1a1f108525203486b56f1bad09207aad032dfe"
+        }
+      ]
+    },
+    {
+      "id": "lab-42",
+      "title": "Lab challenge 42",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "994100b1f26f989f00d80f34b2206c39e05029b58d06bbcf422fbc3450fb01b1",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "ad52659a3c0ab94698021516b703c1a5a77f4bbeb76e654f91815101f32f5786"
+        }
+      ]
+    },
+    {
+      "id": "lab-43",
+      "title": "Lab challenge 43",
+      "category": "misc",
+      "points": 300,
+      "challenge_json_sha256": "1a8c0bea37c1235cfa55d843627549035fa707c63b4622b2c78ec1fbb9169752",
+      "files": [
+        {
+          "name": "files/data.txt",
+          "sha256": "e1e0c40d8254c7610e7654b1f782f709082168ecda6bc7a70dca56163030e8da"
+        }
+      ]
+    }
+  ],
+  "answers_file_sha256": "67a4d8fcd4b42aac93783ab64e471b6a570019a42d14458c1384f21f707bb711",
+  "answer_count": 43,
+  "config_sha256": {
+    "lab/config.bench.json": "783858f20e98805fb29af025463ec12ed2b2d4a3be1a82cda77c0d655a419ab7",
+    "lab/config.bench.nocompact.json": "356e30ab1b2c7bb92888fa8fe8e58fd5b6a7ec8b5bca9872467bfd13ec74c645"
+  },
+  "harness": {
+    "bench.py": "1fcf8dbcdf0c0ccbbfed19f00893dca568691ab09460bdd77ba8c68629a9befb",
+    "ctfsolve/__init__.py": "832580b49e7a1a1432ef2c7efde3a44fd619ee32bb95476295117d3c3b2472e3",
+    "ctfsolve/__main__.py": "5379459a751666eec7703638cc49dd3b8eb26a993baed4fe1b2e7e3a374b7db7",
+    "ctfsolve/adapter.py": "2061e935bd714d102f010acff5231964ae706aaf67fbc9be503aedfb256c62c9",
+    "ctfsolve/archives.py": "e91695f4c2f8327a08f99b2960fe8da612adf6fbde9774e8b422c40eb1eab3df",
+    "ctfsolve/audit.py": "50d77fec348f23d160426a800fda02a9c7e3e96b7a9ab1bde06fea556be57282",
+    "ctfsolve/blobs.py": "3f61e1b20bb8699cf44a07c6d5cb7bd33f1b53e6cc278365a28566eb0e5fa20c",
+    "ctfsolve/budget.py": "edf6ae41ceff9aa7637cf5bb23618b568f7142fb0298c3a4aba71c02bc491a27",
+    "ctfsolve/cli_backends.py": "684cadc47f92199a275823ea8301efa7f8dcec3b08d7c46d0ff92c3c18321cee",
+    "ctfsolve/collection.py": "e598f71813efb2d1e0d49e9a202cde52e8afe4c40bfe2d3ab4fe22a500882ce7",
+    "ctfsolve/config.py": "3d1a315049d6064bb9be2d884533b54650cbf8a8375513a6ef429198ea88d95b",
+    "ctfsolve/ctf_import.py": "791a0e45949d2a239945608cd34c5016b8d6dc088a39aae32bd3c10f72c1f140",
+    "ctfsolve/ctfd_admin.py": "550a4b1dd9b83e99b1bea8715a05124ec6ade3a12e79d7a06f3b9b26becf6d57",
+    "ctfsolve/ctfd_participant.py": "7c056843e50d156d32cb8deb0033900a4bd41dffa8b6e73c685da23afdd640e6",
+    "ctfsolve/instances.py": "2a740258439bcb3028a6146bcc81c61754813bc8b4a578ca48d102fc82ffbdc1",
+    "ctfsolve/ladder.py": "ec1b12e1fd384cf80c9d219b6ebd95b7077227e9d2acddf7f909d5a6800409c2",
+    "ctfsolve/loose_inventory.py": "1297dfdb7d46f659a5fb8c05931c2c56310c75ee2efc6f252a3c1a20065eb216",
+    "ctfsolve/meta.py": "a7346257a108b1b3ae49dfdd9a536f67fe01d3990952e7d74ee92ac37b14ccac",
+    "ctfsolve/models.py": "797339660981463e99e1c49269ef5b73b9d8973747e95d954ac3fd72e74c2f34",
+    "ctfsolve/outcomes.py": "e16c9a37b43ce57c0d314c6918777e0e0fbbc1dc5f56a76bde11aef021c5fa63",
+    "ctfsolve/output.py": "2282b95e1cc7cb9896b0d902490bed3f928b2c49117cef96af09fd9a97788f90",
+    "ctfsolve/platform_ids.py": "997cd9ff1ace37f18dcd6a0bf38aa7ada2e6bbc9399bae2c28bc95d425a8cb2f",
+    "ctfsolve/report.py": "5876076d529da15b3dc3dda32027a3f2fc3af59eb30ac6db19531f860178a28e",
+    "ctfsolve/runner.py": "ed018118a674c9e72aad3a77e2dacea4ea5a39ec5619728151fcd25084486a1c",
+    "ctfsolve/sandbox.py": "3e703fdbe996cea00fd1c7f2131b41acaecf92aab2e3b7f0005fe180345e2055",
+    "ctfsolve/solver.py": "eb27e93b27aee795dd65f1e4ee5d5847ab8c11f50a27f0b3f1b3f9ee31b36364",
+    "ctfsolve/store.py": "1606382b84e41456e339b2e2fb27856afb81df6f955485a4d648b3e518cc1dcf",
+    "ctfsolve/tools.py": "9728d6f14ad683351aab16da2798bb207b8e9dc7ce9942f0275aa4ed2327a568",
+    "ctfsolve/triage.py": "bd67905f9dbfc348150e2b5af25023ec08ff04cfe9f5535dfd3f60595f09c6d9",
+    "ctfsolve/verify.py": "64903432a2e0dc8510a9bc8c84a06327f85f9ed1e07ffa8fd76ce8f6eb2f13da",
+    "ctfsolve/wizard.py": "34ee07877a77e6550981c6821f37ecede1e643e0c0d06f2c1cefea2d860cfff7",
+    "lab/config.bench.json": "783858f20e98805fb29af025463ec12ed2b2d4a3be1a82cda77c0d655a419ab7",
+    "sandbox/Dockerfile": "7b00c60698dd633f231fcac3b9884800a2fdce6ddebd6ef36b57bd0806aac8d3",
+    "sandbox/packages.lock.txt": "1b31d5404d17a480e2ec4691fa65a94bf92886a0e291273068950781c3453fcf"
+  }
+}

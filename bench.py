@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib.util
+from collections import Counter
 import json
 import sqlite3
 import time
@@ -28,8 +29,10 @@ from typing import Callable
 from ctfsolve.adapter import CTFdAdapter
 from ctfsolve.cli_backends import detect
 from ctfsolve.config import Config
+from ctfsolve.ctfd_participant import participant_token
 from ctfsolve.ladder import Rung
 from ctfsolve.meta import ChallengeMeta
+from ctfsolve.outcomes import Outcome, classify
 from ctfsolve.platform_ids import read_map
 from ctfsolve.runner import run_challenge
 
@@ -46,7 +49,7 @@ SUMMARY_FIELDS = [
     "config", "trials", "solved", "errors", "solve_rate", "billed_tokens_total", "billed_tokens_per_solve",
     "input_uncached", "cached_read", "cache_write", "output", "reasoning", "model_calls", "tool_calls",
     "repeated_tool_calls", "backend_tool_calls", "mean_wall_s", "cli_reported_api_equiv_usd",
-]
+] + [f"outcome_{o.value.lower()}" for o in Outcome]
 
 
 def lab_challenges(only: list[str] | None = None) -> list[str]:
@@ -55,10 +58,24 @@ def lab_challenges(only: list[str] | None = None) -> list[str]:
 
 
 def token() -> str:
+    """Lab-admin token. Used only for challenge seeding and reset, never for submissions."""
     for line in (LAB / "ctfd" / ".env").read_text().splitlines():
         if line.startswith("CTFD_TOKEN="):
             return line.split("=", 1)[1]
     raise SystemExit("lab CTFd token missing; run lab/ctfd/bootstrap.py")
+
+
+BENCH_ACCOUNT = "ctfsolve-benchmark"
+BENCH_STORE = HERE / "runtime" / "ctf" / "benchmark_account.json"  # git-ignored, mode 0600
+
+
+def submission_token(admin: str, store: Path = BENCH_STORE) -> str:
+    """Player token for benchmark submissions, so solves are not recorded on the admin account.
+
+    Created once with the admin token (first use), then read from `store`. The lab reset deletes
+    challenges only, not users, so this account survives every trial reset.
+    """
+    return participant_token("http://127.0.0.1:8000", admin, store, name=BENCH_ACCOUNT)
 
 
 def load_seed():
@@ -92,7 +109,7 @@ def pilot_limit(base_max: int, budget_total: int | None, spent: int, trials_left
 
 
 TRIAL_FIELDS = [
-    "config", "challenge", "rep", "difficulty", "category", "status", "detail", "wall_s", "model_calls",
+    "config", "challenge", "rep", "difficulty", "category", "status", "outcome", "detail", "wall_s", "model_calls",
     "tool_calls", "repeated_tool_calls", "input_uncached", "cached_read", "cache_write", "output",
     "reasoning", "billed", "token_limit", "overshoot", "models",
 ]
@@ -152,6 +169,7 @@ def execute(plan: list[tuple[str, str, int]], run_one: Callable[[str, str, int],
         except Exception as e:  # recorded, not fatal: one broken trial must not stop the matrix
             row.update({"status": "error", "detail": f"{type(e).__name__}: {str(e)[:300]}", "totals": {}})
         row.setdefault("wall_s", round(time.monotonic() - t0, 2))
+        row["outcome"] = classify(row).value
         rows.append(row)
         with open(out / "trials.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -174,7 +192,9 @@ def summarize(rows: list[dict]) -> list[dict]:
             return sum(r.get("totals", {}).get(k, 0) for r in rs)
 
         billed = sum(t(k) for k in BILLED)
+        by_outcome = Counter(classify(r).value for r in rs)
         out.append({
+            **{f"outcome_{o.value.lower()}": by_outcome[o.value] for o in Outcome},
             "config": name, "trials": n, "solved": solved, "errors": errors,
             "solve_rate": round(solved / n, 3),
             "billed_tokens_total": billed,
@@ -293,7 +313,7 @@ def main() -> int:
     (out / "env.json").write_text(json.dumps({"cli": cli, "plan_size": len(plan)}, indent=2))
 
     seed = load_seed()
-    adapter = CTFdAdapter("http://127.0.0.1:8000", token(), base.lab_allowed_hosts)
+    adapter = CTFdAdapter("http://127.0.0.1:8000", submission_token(token()), base.lab_allowed_hosts)
 
     def run_one(config_name: str, cid: str, rep: int) -> dict:
         spent = sum(r.get("totals", {}).get(k, 0) for r in read_rows(out) for k in BILLED)
