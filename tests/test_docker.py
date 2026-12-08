@@ -19,7 +19,7 @@ from ctfsolve.sandbox import DockerSandbox
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
-IMAGE = "ubuntu:24.04"
+IMAGE = "ctfsolve-sandbox:kali-2026.1"
 # Fixed platform ids for hermetic tests. The real map lives in git-ignored lab/runtime/.
 PLATFORM = {"lab-01": "1", "lab-02": "2", "lab-03": "3"}
 

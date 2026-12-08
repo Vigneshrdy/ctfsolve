@@ -7,7 +7,7 @@ Scope: authorized local lab challenges only. The included lab runs a local CTFd 
 ## Requirements
 
 - Python 3.12 (no third-party Python packages)
-- Docker, able to pull `ubuntu:24.04`
+- Docker, able to build `sandbox/` (base `kalilinux/kali-rolling`, pinned by digest)
 - Optional, for the model backends: a logged-in local `claude` (Claude Code) or `codex` (Codex CLI). ctfsolve uses each CLI's own login and never reads or copies its credentials.
 - Optional, for the lab: Docker Compose
 
@@ -29,7 +29,7 @@ Config is JSON. Relative paths resolve against the config file's directory.
   "work_root": "work",
   "blob_root": "blobs",
   "db_path": "state.sqlite",
-  "sandbox": {"image": "ubuntu:24.04", "network": "none", "memory": "1g", "cpus": "1", "pids": 256},
+  "sandbox": {"image": "ctfsolve-sandbox:kali-2026.1", "network": "none", "memory": "1g", "cpus": "1", "pids": 256},
   "rungs": [{"name": "r0", "provider": "claude-cli", "model": "", "session": "stateless"}],
   "limits": {"max_tokens": 300000, "max_usd": 1.0, "max_turns": 30, "max_wall_s": 900},
   "lab_allowed_hosts": ["127.0.0.1", "localhost"],
@@ -87,7 +87,7 @@ python3 seed.py            # loads every challenge in lab/answers.json; --reset 
 - `lab/make_lab.py` writes the three original challenges (`lab-01`..`lab-03`).
 - `lab/make_dataset.py` writes 40 challenges (`lab-04`..`lab-43`) at three difficulties: one encoding layer, a substitution or single-byte XOR with an unknown key, and three stacked layers. Output is deterministic and each chain is round-trip checked.
 - Both write answers into `lab/answers.json`, which is git-ignored and must not be published.
-- Category-specific isolated environments (pwn, web, forensics images) are not built yet. All current challenges run in the same `ubuntu:24.04` sandbox.
+- Category-specific isolated environments (pwn, web, forensics images) are not built yet. All current challenges run in the same `ctfsolve-sandbox:kali-2026.1` sandbox.
 
 ## Architecture
 

@@ -3,7 +3,7 @@
   "blob_root": "../data/blobs",
   "db_path": "../data/ctfsolve.sqlite",
   "skills_root": "/home/headcracked/.claude/skills",
-  "sandbox": {"image": "ubuntu:24.04", "network": "none", "memory": "512m", "cpus": "1", "pids": 128},
+  "sandbox": {"image": "ctfsolve-sandbox:kali-2026.1", "network": "none", "memory": "512m", "cpus": "1", "pids": 128},
   "rungs": [
     {"name": "r0", "provider": "claude-cli", "model": "", "session": "stateless"}
   ],

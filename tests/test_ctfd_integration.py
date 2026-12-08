@@ -56,7 +56,7 @@ class CTFdIntegrationTest(unittest.TestCase):
         cfg = t / "config.json"
         cfg.write_text(json.dumps({
             "work_root": "work", "blob_root": "blobs", "db_path": "state.sqlite",
-            "sandbox": {"image": "ubuntu:24.04", "network": "none", "memory": "512m", "cpus": "1",
+            "sandbox": {"image": "ctfsolve-sandbox:kali-2026.1", "network": "none", "memory": "512m", "cpus": "1",
                         "pids": 128},
             "rungs": [{"name": "r0", "provider": "scripted", "model": "m-scripted"}],
             "limits": {"max_turns": 10},

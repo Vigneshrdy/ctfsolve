@@ -15,7 +15,7 @@ DEFAULT_FLAG_FORMAT = r"[A-Za-z0-9_]+\{[^{}\s]+\}"
 
 @dataclass(frozen=True)
 class SandboxCfg:
-    image: str = "ubuntu:24.04"
+    image: str = "ctfsolve-sandbox:kali-2026.1"
     network: str = "none"
     memory: str = "1g"
     cpus: str = "1"
@@ -64,7 +64,7 @@ class Config:
             db_path=p(raw["db_path"]),
             skills_root=p(skills) if skills else None,
             sandbox=SandboxCfg(
-                image=sb.get("image", "ubuntu:24.04"), network=sb.get("network", "none"),
+                image=sb.get("image", "ctfsolve-sandbox:kali-2026.1"), network=sb.get("network", "none"),
                 memory=sb.get("memory", "1g"), cpus=str(sb.get("cpus", "1")),
                 pids=int(sb.get("pids", 256)),
             ),

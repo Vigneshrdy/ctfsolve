@@ -41,7 +41,7 @@ def validate(*, ctfd_url: str, token_env: str, provider: str, session: str, max_
         "work_root": "work", "blob_root": "blobs", "db_path": "state.sqlite",
         "ctfd": {"url": f"{parts.scheme}://{parts.netloc}", "token_env": token_env},
         "lab_allowed_hosts": [host],
-        "sandbox": {"image": "ubuntu:24.04", "network": "none", "memory": "1g", "cpus": "1", "pids": 256},
+        "sandbox": {"image": "ctfsolve-sandbox:kali-2026.1", "network": "none", "memory": "1g", "cpus": "1", "pids": 256},
         "rungs": [{"name": "r0", "provider": provider, "model": "", "session": session}],
         "limits": {"max_tokens": max_tokens, "max_turns": max_turns, "max_wall_s": max_wall_s},
         "prices": {},
