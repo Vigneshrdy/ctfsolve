@@ -268,3 +268,91 @@ The plan is one sandbox image per category: pwn (gdb, pwntools), web (a local vu
 - Live runs of any kind (by request).
 - Category-specific environments.
 - Fixes to global `ctfctl` / `search-writeups.sh` references (needs decision).
+
+---
+
+# Phase 3 pilot: claude-stateless, 9 challenges, live
+
+Run: `data/bench/pilot-claude-stateless/` (git-ignored; `trials.csv`, `trials.jsonl`, `summary.csv`, `env.json`, `plan.json`).
+
+**Setup.** Config `lab/config.bench.json`, rung `claude-cli` stateless. Model reported by the CLI on every trial: `claude-haiku-5-5`. CLI 2.1.339. Codex disabled. `ANTHROPIC_API_KEY` stripped from the child env, so no API key was used. Limits per trial: 8 turns, 600 s wall. Pilot-wide budget 150,000 billed tokens; each trial capped at what remained.
+
+**Mix.** Three per difficulty; both categories present, but only `misc` and `crypto` (no pwn, web, or forensics in this dataset).
+- d1 (one layer): lab-06 hex, lab-08 rot13, lab-09 reversed
+- d2 (cipher, unknown key): lab-17 xor+hex, lab-20 shift, lab-27 xor+hex
+- d3 (three layers): lab-31 reversed/shift/base64, lab-32 xor/hex/reversed, lab-34 rot13/base32/hex
+
+## Per-trial results (measured)
+
+| Challenge | Diff | Status | Billed | Model calls | Tool calls | Wall s | Detail |
+|---|---|---|---|---|---|---|---|
+| lab-06 | 1 | solved | 4,368 | 2 | 1 | 9.2 | |
+| lab-08 | 1 | solved | 13,327 | 5 | 2 | 50.1 | |
+| lab-09 | 1 | solved | 6,816 | 2 | 1 | 12.5 | |
+| lab-17 | 2 | **gave_up** | 4,352 | 1 | 0 | 7.6 | first turn: said bash tool was missing; never used a tool |
+| lab-20 | 2 | solved | 7,387 | 2 | 1 | 14.8 | |
+| lab-27 | 2 | solved | 39,419 | 7 | 6 | 44.3 | |
+| lab-31 | 3 | solved | 10,100 | 3 | 2 | 18.5 | |
+| lab-32 | 3 | **budget** | 39,559 | 8 | 6 | 54.7 | `max_turns` (8), not tokens |
+| lab-34 | 3 | solved | 23,791 | 6 | 5 | 34.2 | |
+
+## Totals (measured)
+
+- Solved **7/9** (78%). With n=9 the interval is wide; do not read this as a rate.
+- Billed **149,119** of 150,000 pilot budget (99.4%). The pilot budget was not exceeded. No trial hit its per-trial cap. The graceful-stop path (`PilotBudgetExhausted`) is covered by tests but was not exercised live.
+- Model calls 36, tool calls 24, wall 245.8 s total (mean 27.3 s per trial).
+- Composition of billed tokens:
+  - uncached input 100 (0.1%)
+  - cache read 60,773 (40.8%)
+  - cache write 58,819 (39.4%)
+  - output 29,427 (19.7%)
+  - reasoning 0 (not reported on this path)
+- Cache hit ratio (read ÷ read+write): **50.8%**.
+- Mean billed per solved trial by difficulty: d1 **8.2k** (3/3), d2 **23.4k** (2/3 solved), d3 **16.9k** (2/3 solved). Cost follows the number of calls more than the tier.
+
+## Per-call evidence (store `model_call`, measured)
+
+Cache write is about 1–3k per call. Cache read is usually a few thousand but falls back to ~936 on some calls. Example, lab-27 (7 calls), reads per call: 2,237 · 936 · 3,098 · 3,376 · 3,816 · 4,113 · 936. Writes per call: 1,304 · 930 · 1,856 · 2,147 · 2,646 · 3,049 · 3,068. Calls 2 and 7 miss almost entirely, so the growing transcript is only partly cache-readable and is often re-written.
+
+This is the main cost mechanism in stateless mode: the prefix the cache can read does not reliably extend with the transcript. The exact cause of the full misses on calls 2 and 7 is not yet confirmed.
+
+Earlier Claude resume probe (Phase 2, n=3): resume cache reads were about 80% of cache tokens vs about 46% for stateless. Resume totals were similar on the easy set, but the cache pattern is different. This is the first thing to test on the pilot.
+
+## Failure reasons
+
+1. **lab-17 false give-up on turn 1.** The model reported that bash was unavailable. The action protocol asks for JSON, and no tool was attempted. Harness accepted GIVE_UP immediately. Model echoed the `GIVE_UP:` prefix into its reason, so the detail reads `GIVE_UP: GIVE_UP: ...`. Cosmetic, not a code bug.
+2. **lab-32 turn cap.** Three-layer chain (xor, hex, reversed). Used all 8 turns with 6 tool calls; still spent only 39.6k tokens. Turn cap is the binding limit, not the token budget.
+
+## Analysis: bottlenecks
+
+**Reliability** (7/9; both failures are harness or protocol issues, not missing tools):
+- Premature GIVE_UP with no tool attempt. Fixable in the harness.
+- Turn cap on three-layer chains. Each turn runs one action, so chains of 3 decodes need at least 4 calls plus exploration.
+
+**Resource consumption:**
+- Cache writes are 39% of billed. The transcript is re-written each turn because the cached prefix never grows with it. This is the largest lever.
+- Output is 20%. Per-call output ranged from ~300 to ~2,000 tokens for single actions. The eight-field action schema is a likely cause; not yet measured.
+- Uncached input is negligible (0.1%). Fixed overhead is no longer the problem for Claude; per-turn growth is.
+
+**Environments:** no failure in this pilot was caused by a missing tool in the sandbox. The one tool-related failure was protocol confusion. Category-specific environments are **not needed on this evidence**. The pilot also covers no pwn, web, or forensics challenges, so it cannot rule them out for those categories.
+
+## Recommended next phase (Phase 4): reliability and cache efficiency
+
+Do not build environments or run the full 43 yet. In order:
+
+1. **Test `claude-resume` on the same 9 challenges.** Cheap (about 60–70k tokens), tests the cache hypothesis directly, and uses the same budget. If reads dominate, resume becomes the default for multi-turn solves.
+2. **Make stateless rendering cache-stable.** Keep an append-only, byte-stable transcript prefix, and compact only at fixed points. Track cache hit ratio as a first-class metric. Target well above 50%.
+3. **Reject GIVE_UP before any tool call.** Re-prompt once with the tool contract. Strip the duplicated prefix.
+4. **Slim the action schema.** Make only `tool` required and measure output share before and after.
+5. **Turn cap for multi-layer chains.** Either raise `max_turns` for d3 (8 → 12) or allow one multi-command bash action per turn. Decide by measuring cost per solve.
+6. **Re-run the same 9 challenges with two reps** (18 trials, about 300k tokens worst case at the same 150k-per-pilot budget). Compare before and after on identical challenges. Only then decide on the full 43.
+
+Estimated cost of steps 1–6 together: one pilot-sized run per variant. Each run is capped at 150k total, so the total is bounded by the number of variants.
+
+## Limitations of this pilot
+
+- n=9, one rep per challenge. Solve-rate differences of one trial are noise.
+- Only two categories (misc, crypto). No evidence about pwn, web, or forensics.
+- The graceful budget-stop path was not triggered live.
+- The per-call evidence comes from one model (haiku-5-5) and from the store's per-call rows. The output-per-call cause is not confirmed.
+- Subscription usage was not checked against these numbers.
