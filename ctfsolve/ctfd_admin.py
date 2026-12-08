@@ -48,10 +48,17 @@ class CTFdAdmin:
                 return out
             page += 1
 
+    def challenge(self, challenge_id: int) -> dict:
+        """Detail view. The list endpoint omits description, so stale-text checks need this."""
+        return self._call("GET", f"/api/v1/challenges/{challenge_id}")["data"]
+
     def create(self, *, name: str, category: str, description: str, value: int, visible: bool) -> int:
         body = {"name": name, "category": category, "description": description, "value": value,
                 "state": "visible" if visible else "hidden", "type": "standard"}
         return self._call("POST", "/api/v1/challenges", body)["data"]["id"]
+
+    def update_challenge(self, challenge_id: int, **fields) -> None:
+        self._call("PATCH", f"/api/v1/challenges/{challenge_id}", fields)
 
     def add_static_flag(self, challenge_id: int, flag: str) -> None:
         self._call("POST", "/api/v1/flags", {"challenge_id": challenge_id, "type": "static",

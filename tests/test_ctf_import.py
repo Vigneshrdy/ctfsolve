@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from ctfsolve import archives, collection as C
 from ctfsolve import ctf_import as ci
@@ -47,17 +48,29 @@ class FakeAdmin:
         self.store: dict[int, dict] = {}
         self.flags: dict[int, str] = {}
         self.files: dict[int, list[str]] = {}
+        self.sent: list[str] = []          # every description the publish path sent, created or updated
         self.next = 1000
         self.creates = 0
+        self.updates = 0
 
     def challenges(self):
-        return dict(self.store)
+        return {k: {kk: vv for kk, vv in v.items() if kk != "description"} for k, v in self.store.items()}
+
+    def challenge(self, cid):
+        return dict(self.store[cid])
 
     def create(self, *, name, category, description, value, visible):
         self.next += 1
         self.creates += 1
-        self.store[self.next] = {"id": self.next, "name": name, "category": category, "value": value}
+        self.sent.append(description)
+        self.store[self.next] = {"id": self.next, "name": name, "category": category, "value": value,
+                                 "description": description}
         return self.next
+
+    def update_challenge(self, cid, **fields):
+        self.updates += 1
+        self.sent.append(fields.get("description", ""))
+        self.store[cid].update(fields)
 
     def add_static_flag(self, cid, flag):
         self.flags[cid] = flag
@@ -277,11 +290,166 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(admin.flags[cid], "CTF{pub_ok}")
         self.assertEqual(admin.files[cid], ["f.bin"])
 
+    def test_failed_flag_leaves_no_ctfd_id_and_retry_creates_one(self):
+        class FlagFailsOnce(FakeAdmin):
+            failed = False
+
+            def add_static_flag(self, cid, flag):
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("flag endpoint down")
+                super().add_static_flag(cid, flag)
+
+        admin = FlagFailsOnce()
+        first = ci.publish(self.out, admin)
+        self.assertEqual(len(first["errors"]), 1)
+        manifest = json.loads((self.out / "manifest.json").read_text())
+        okay = next(r for r in manifest["records"] if r["title"] == "Okay")
+        self.assertIsNone(okay.get("ctfd_id"))
+        self.assertEqual(len(admin.store), 0)        # the half-made challenge was deleted
+        second = ci.publish(self.out, admin)
+        self.assertEqual(len(second["created"]), 1)
+        self.assertEqual(len(admin.store), 1)
+        (cid,) = admin.store
+        self.assertEqual(admin.flags[cid], "CTF{pub_ok}")
+
+    def test_failed_delete_reports_orphan_and_rerun_does_not_duplicate(self):
+        class FlagAndDeleteFailOnce(FakeAdmin):
+            flag_failed = False
+            delete_failed = False
+
+            def add_static_flag(self, cid, flag):
+                if not self.flag_failed:
+                    self.flag_failed = True
+                    raise RuntimeError("flag endpoint down")
+                super().add_static_flag(cid, flag)
+
+            def delete(self, cid):
+                if not self.delete_failed:
+                    self.delete_failed = True
+                    raise RuntimeError("delete endpoint down")
+                super().delete(cid)
+
+        admin = FlagAndDeleteFailOnce()
+        first = ci.publish(self.out, admin)
+        (orphan_id,) = admin.store
+        self.assertTrue(any(str(orphan_id) in e["error"] for e in first["errors"]))
+        second = ci.publish(self.out, admin)
+        self.assertEqual(second["created"], [])
+        self.assertEqual(admin.creates, 1)           # no second copy of "Okay"
+        self.assertIn(f"orphan candidate Okay id {orphan_id}", [e["error"] for e in second["errors"]])
+
+    def test_write_failure_restores_ctfd_id_in_memory_and_deletes_challenge(self):
+        admin = FakeAdmin()
+        seen = []
+
+        def fail_write(path, obj):
+            seen.append(obj)
+            raise OSError("disk full")
+
+        with mock.patch.object(ci, "_write_json", side_effect=fail_write):
+            result = ci.publish(self.out, admin)
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertEqual(admin.store, {})            # the half-made challenge was deleted
+        okay = next(r for r in seen[0]["records"] if r["title"] == "Okay")
+        self.assertNotIn("ctfd_id", okay)            # in-memory record restored before the delete
+
     def test_public_copy_is_byte_identical_to_source(self):
         m = json.loads((self.out / "manifest.json").read_text())
         rec = next(r for r in m["records"] if r["title"] == "Okay")
         copied = (self.out / "public" / rec["id"] / "files" / "f.bin").read_bytes()
         self.assertEqual(copied, (self.root / "challenges/misc/ok/files/f.bin").read_bytes())
+
+
+class FlagInDescriptionTest(unittest.TestCase):
+    """Descriptions that carry a known flag (own or another record's) are scrubbed before they reach the platform."""
+    OWN = "CTF{cruise_own}"
+    OTHER = "CTF{other_own}"
+
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.root = Path(self._t.name) / "col"
+        self.out = Path(self._t.name) / "store"
+        self.root.mkdir()
+        write(self.root / "challenges" / "misc" / "cruise" / "README.md",
+              README.format(title="Cruise Night", cat="misc", pts=10, desc=f"Find it. {self.OWN}", atts=""))
+        write(self.root / "challenges" / "misc" / "other" / "README.md",
+              README.format(title="Other", cat="misc", pts=10, desc=f"Not {self.OWN} and not {self.OTHER}.", atts=""))
+        write(self.root / "challenges" / "SOLVED_FLAGS.md",
+              "| Challenge | Category | Pts | Flag |\n|---|---|---|---|\n"
+              f"| Cruise Night | Misc | 10 | `{self.OWN}` |\n| Other | Misc | 10 | `{self.OTHER}` |\n")
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def manifest(self) -> dict:
+        return json.loads((self.out / "manifest.json").read_text())
+
+    def test_own_flag_is_scrubbed_from_manifest(self):
+        ci.scan(self.root, self.out)
+        self.assertNotIn(self.OWN, (self.out / "manifest.json").read_text())
+        self.assertNotIn(self.OTHER, (self.out / "manifest.json").read_text())
+        rec = next(r for r in self.manifest()["records"] if r["title"] == "Cruise Night")
+        self.assertEqual(rec["description"], "Find it. [flag removed at import]")
+        self.assertIn(C.SCRUB_REASON, rec["reasons"])
+        self.assertEqual(rec["status"], "importable")    # the scrub note alone does not block publishing
+
+    def test_stale_description_is_updated_once_and_rerun_updates_nothing(self):
+        ci.scan(self.root, self.out)
+        admin = FakeAdmin()
+        ci.publish(self.out, admin)
+        cid = next(k for k, v in admin.store.items() if v["name"] == "Cruise Night")
+        admin.store[cid]["description"] = "stale text from an earlier import"
+        second = ci.publish(self.out, admin)
+        self.assertEqual([u["ctfd_id"] for u in second["updated"]], [cid])
+        self.assertEqual(second["created"], [])
+        self.assertTrue(admin.store[cid]["description"].startswith("Find it. [flag removed at import]"))
+        creates, updates = admin.creates, admin.updates
+        third = ci.publish(self.out, admin)
+        self.assertEqual(third["updated"], [])
+        self.assertEqual(third["created"], [])
+        self.assertEqual((admin.creates, admin.updates), (creates, updates))
+
+    def test_no_flag_string_is_ever_sent_in_a_description(self):
+        ci.scan(self.root, self.out)
+        admin = FakeAdmin()
+        ci.publish(self.out, admin)
+        admin.store[next(iter(admin.store))]["description"] = "stale"
+        ci.publish(self.out, admin)
+        self.assertTrue(admin.sent)
+        for text in admin.sent:
+            self.assertNotIn(self.OWN, text)
+            self.assertNotIn(self.OTHER, text)
+
+
+class EventFlagScrubTest(unittest.TestCase):
+    FLAG = "CTF{event_leak}"
+
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.root = Path(self._t.name) / "col"
+        self.out = Path(self._t.name) / "store"
+        self.root.mkdir()
+        p = write(self.root / "challenges" / "misc" / "evt" / "README.md",
+                  README.format(title="Evt", cat="misc", pts=10, desc="Plain text.", atts=""))
+        p.write_text(p.read_text() + f"\nOriginally from Some CTF {self.FLAG} by someone.\n")
+        write(self.root / "challenges" / "SOLVED_FLAGS.md",
+              f"| Challenge | Category | Pts | Flag |\n|---|---|---|---|\n| Evt | Misc | 10 | `{self.FLAG}` |\n")
+        ci.scan(self.root, self.out)
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def test_known_flag_in_event_line_is_not_published(self):
+        admin = FakeAdmin()
+        result = ci.publish(self.out, admin)
+        self.assertEqual(len(result["created"]), 1)
+        self.assertTrue(admin.sent)
+        for text in admin.sent:
+            self.assertNotIn(self.FLAG, text)
+            self.assertIn("Source: Some CTF [flag removed at import]", text.replace(" by someone", ""))
+        (cid,) = admin.flags
+        self.assertEqual(admin.flags[cid], self.FLAG)     # the flag itself still goes to the flag endpoint
 
 
 class ArchiveSafetyTest(unittest.TestCase):

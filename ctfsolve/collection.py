@@ -309,9 +309,28 @@ def finalize(records: list[Record], root: Path, known: dict[str, dict[str, str]]
             rec.reasons.append("no known flag")
         rec.key = _content_key(rec)
         rec.id = "ch-" + rec.key[:10]
+    _scrub_descriptions(records, known)      # after the keys: scrubbing must not change content ids
     _mark_duplicates(records)
     for rec in records:
-        rec.status = "duplicate" if rec.duplicate_of else ("incomplete" if rec.reasons else "importable")
+        blocking = [r for r in rec.reasons if r != SCRUB_REASON]
+        rec.status = "duplicate" if rec.duplicate_of else ("incomplete" if blocking else "importable")
+
+
+SCRUB_REASON = "description contained a known flag; removed"
+SCRUB_TEXT = "[flag removed at import]"
+
+
+def _scrub_descriptions(records: list[Record], known: dict[str, dict[str, str]]) -> None:
+    """Remove every known flag value from every description, so no published text carries an answer."""
+    flags = {v for table in known.values() for v in table.values()} | {r.flag for r in records if r.flag}
+    flags.discard(None)
+    flags.discard("")
+    for rec in records:
+        for flag in flags:
+            if flag in rec.description:
+                rec.description = rec.description.replace(flag, SCRUB_TEXT)
+                if SCRUB_REASON not in rec.reasons:
+                    rec.reasons.append(SCRUB_REASON)
 
 
 def _content_key(rec: Record) -> str:

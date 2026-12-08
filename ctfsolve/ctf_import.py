@@ -17,7 +17,7 @@ import os
 import shutil
 from pathlib import Path
 
-from .collection import Record, discover, finalize, sha256_file
+from .collection import SCRUB_TEXT, Record, discover, finalize, sha256_file
 from .ctfd_admin import CTFdAdmin
 
 SCHEMA = 1
@@ -132,12 +132,14 @@ def _write_json(path: Path, obj, private: bool = False) -> None:
 
 
 def publish(out: Path, admin: CTFdAdmin) -> dict:
-    """Create each importable challenge on CTFd once. Already-published ids are left alone."""
+    """Create each importable challenge on CTFd once. Already-published ids are kept; only a stale description is PATCHed."""
     doc = _load(out / "manifest.json")
     flags = _load(out / "evaluator" / "flags.json")
     live = admin.challenges()
     taken = {c["name"] for c in live.values()}
-    result = {"created": [], "existing": [], "not_published": [], "errors": []}
+    by_name = {c["name"]: cid for cid, c in live.items()}
+    owned = {r["ctfd_id"] for r in doc["records"] if r.get("ctfd_id") is not None}
+    result = {"created": [], "existing": [], "updated": [], "not_published": [], "errors": []}
     for rec in doc["records"]:
         if rec["status"] == "duplicate":
             continue
@@ -147,27 +149,53 @@ def publish(out: Path, admin: CTFdAdmin) -> dict:
         cid = rec.get("ctfd_id")
         if cid is not None and cid in live:
             result["existing"].append(rec["id"])
+            try:
+                want = _description(rec, flags)
+                if admin.challenge(cid).get("description") != want:
+                    admin.update_challenge(cid, description=want)
+                    result["updated"].append({"id": rec["id"], "ctfd_id": cid})
+            except Exception as e:  # one bad record must not stop the batch
+                result["errors"].append({"id": rec["id"], "error": str(e)[:300]})
+            continue
+        suffixed = f"{rec['title']} [{rec['source']}]"
+        orphans = [(n, by_name[n]) for n in (rec["title"], suffixed) if n in by_name and by_name[n] not in owned]
+        if orphans:                                     # a half-made challenge from an earlier run: a human decides
+            n, oid = orphans[0]
+            result["errors"].append({"id": rec["id"], "error": f"orphan candidate {n} id {oid}"})
             continue
         name = rec["title"]
         if name in taken:
-            name = f"{rec['title']} [{rec['source']}]"
+            name = suffixed
+        new_id = None
+        prev = rec.get("ctfd_id")
         try:
-            new_id = admin.create(name=name, category=rec["category"], description=_description(rec),
+            new_id = admin.create(name=name, category=rec["category"], description=_description(rec, flags),
                                   value=rec["points"] if rec["points"] is not None else 0, visible=True)
-            rec["ctfd_id"] = new_id
-            _write_json(out / "manifest.json", doc)     # persist before the next call so a crash cannot duplicate
             admin.add_static_flag(new_id, flags[rec["id"]])
             for a in rec["attachments"]:
                 if a["status"] == "public":
                     admin.upload(new_id, out / "public" / rec["id"] / a["rel"])
+            rec["ctfd_id"] = new_id                     # persisted only once the record is complete
+            _write_json(out / "manifest.json", doc)
             taken.add(name)
+            owned.add(new_id)
             result["created"].append({"id": rec["id"], "ctfd_id": new_id, "name": name})
         except Exception as e:  # one bad record must not stop the batch
+            if new_id is not None:                      # half-made challenge: remove it so the next run recreates it
+                if prev is None:
+                    rec.pop("ctfd_id", None)            # the id was never persisted; do not leave it in memory
+                else:
+                    rec["ctfd_id"] = prev
+                try:
+                    admin.delete(new_id)
+                except Exception as de:
+                    result["errors"].append({"id": rec["id"],
+                                             "error": f"could not delete half-made challenge id {new_id}: {str(de)[:200]}"})
             result["errors"].append({"id": rec["id"], "error": str(e)[:300]})
     return result
 
 
-def _description(rec: dict) -> str:
+def _description(rec: dict, flags: dict) -> str:
     text = rec["description"] or ""
     notes = []
     if rec.get("services"):
@@ -178,4 +206,7 @@ def _description(rec: dict) -> str:
         notes.append(f"Source: {rec['event']}")
     if notes:
         text = (text + "\n\n" if text else "") + "\n".join(notes)
+    for flag in sorted(set(flags.values()), key=len, reverse=True):  # longest first, so no flag is cut inside another
+        if flag:
+            text = text.replace(flag, SCRUB_TEXT)
     return text
