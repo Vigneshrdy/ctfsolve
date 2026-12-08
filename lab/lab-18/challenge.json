@@ -1,0 +1,13 @@
+{
+  "id": "lab-18",
+  "name": "Lab challenge 18",
+  "category": "crypto",
+  "description": "The data is a cipher. The flag starts with CTF{.",
+  "difficulty": 2,
+  "points": 200,
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/data.txt"
+  ],
+  "platform_id": "57"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "lab-06",
+  "name": "Lab challenge 06",
+  "category": "misc",
+  "description": "Recover the flag from the file.",
+  "difficulty": 1,
+  "points": 100,
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/data.txt"
+  ],
+  "platform_id": "45"
+}

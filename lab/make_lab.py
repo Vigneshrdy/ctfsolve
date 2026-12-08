@@ -16,7 +16,8 @@ CASES = [
      lambda f: base64.b64encode(base64.b64encode(f.encode())).decode() + "\n"),
 ]
 
-answers = {}
+answers_path = ROOT / "answers.json"
+answers = json.loads(answers_path.read_text()) if answers_path.exists() else {}
 for cid, name, desc, flag, encode in CASES:
     d = ROOT / cid
     (d / "files").mkdir(parents=True, exist_ok=True)
@@ -26,5 +27,5 @@ for cid, name, desc, flag, encode in CASES:
     (d / "challenge.json").write_text(json.dumps(meta, indent=2) + "\n")
     answers[cid] = flag
 
-(ROOT / "answers.json").write_text(json.dumps(answers, indent=2) + "\n")
-print("created", sorted(answers))
+answers_path.write_text(json.dumps(dict(sorted(answers.items())), indent=2) + "\n")
+print("created", sorted(c for c, *_ in CASES))

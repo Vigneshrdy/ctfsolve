@@ -1,0 +1,13 @@
+{
+  "id": "lab-34",
+  "name": "Lab challenge 34",
+  "category": "misc",
+  "description": "Several layers were applied, in order. The flag starts with CTF{.",
+  "difficulty": 3,
+  "points": 300,
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/data.txt"
+  ],
+  "platform_id": "73"
+}
