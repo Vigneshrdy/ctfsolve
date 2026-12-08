@@ -697,3 +697,53 @@ Whole suite: 160 tests. Five live tests skip without `CTFD_TOKEN`; with the toke
 - Full 43-challenge model benchmark (not run, per request).
 - Global `ctfctl` / `search-writeups.sh` references (untouched).
 - Phase 6 commits are not pushed (`origin/main` is at `e7f7208`). Push on request.
+
+## Phases 7–9: evaluation, reliability, local platform
+
+Full consolidated report: `FINAL_REPORT.md`. This section records what changed and what was verified.
+
+### Phase 7: platform correctness and evaluation
+- Phase 6 pushed to `origin/main` (`e7f7208..a97117f`). Gitleaks: history clean, working tree hits limited to git-ignored `lab/ctfd/.env` and runtime files.
+- **Flag leak found and fixed.** Two published challenges (Cruise Night, Welcome) had their own flag inside the description. Fix: known flag values are scrubbed from descriptions at import and again on the composed text sent to CTFd. Publish now also updates stale descriptions on existing challenges (`updated` count). Live result after fix: 0 of 56 published descriptions contain a known flag; a rerun creates 0 and updates 0.
+- **Loose folders reviewed, originals untouched.** `ctfsolve/loose_inventory.py` inventories the 31 loose folders read-only (before/after snapshot of 3,412 entries identical). Verdicts: 4 full, 27 partial, 6 none. Category and flag hints are noisy; the two Challenge Index READMEs were mis-marked "full". Nothing from this inventory is imported.
+- **Unpublished drafts.** The 18 incomplete challenges stay in the manifest as drafts with reasons. None are created in CTFd, and no flag or description is invented.
+- **Benchmark freeze.** `benchmarks/lab43.manifest.json` (version 1.0.0): 43 challenges, digests of each challenge, lab config, answers file digest (`67a4d8fcd4b4…`, digest only), and the harness code. `python3 -m benchmarks.freeze --check` detects drift in any ctfsolve module, the sandbox Dockerfile, the package lock or the bench config.
+- **Outcome classes.** `ctfsolve/outcomes.py` classifies trials as SOLVED, INCORRECT, PLATFORM_ERROR, ENVIRONMENT_ERROR, BUDGET_CUTOFF or TIMEOUT. Mapping is documented in the module. `bench.py` records `outcome` per trial and per-outcome counts in summaries. Limitation: existing trial rows have no outcome field; the viewer marks them "not recorded".
+- **Offline evaluator tests.** 17 tests in `tests/test_benchmark_eval.py` drive correct, incorrect, duplicate, missing attachment, wall and turn timeouts, token budget, and platform 429 or adapter errors through `run_challenge` with a fake sandbox and scripted agent. An unavailable instance is exercised through `DockerSandbox.start` with subprocess mocked. The `ctfsolve/instances.py` path is covered only by `classify()` and the ownership-guard tests.
+- **Account separation.** The validator and benchmark accounts are separate from the personal `lab-admin` account. Bench trials now submit with a `ctfsolve-benchmark` player token (store `runtime/ctf/benchmark_account.json`, mode 0600, admin token never written). Trial reset (`lab/ctfd/seed.py`) deletes challenges, not users.
+- **Open separation issue.** `lab-admin` (user 1) still holds 23 submissions from my earlier validation runs (6 correct, 17 incorrect). Not deleted: this is destructive and needs your approval. Earlier benchmark trials also ran on the admin token and their solves stay on that account.
+
+### Phase 8: reliability, reproducibility, maintenance
+- **Base image pinned** by digest (`kalilinux/kali-rolling@sha256:007d88a0…`). No-cache rebuild reproduces all 111 `packages.lock.txt` entries exactly, checked today. Limitation: apt installs are unversioned and the Kali mirror is not a frozen snapshot, so reproducibility holds for today's mirror only.
+- **Lab images pinned** (`lab/ctfd/docker-compose.yml`): CTFd, MariaDB and Redis were floating tags; now pinned to the digests running in the lab. `docker compose config -q` validates.
+- **Compaction off by default.** `compact_after` defaults to 0 in `config.py`, `solver.py` and `wizard.py`. `lab/config.bench.json` keeps 6 deliberately: it is the frozen benchmark setting (covered by the freeze digest). `lab/config.lab.json` also still sets 6 and was not changed.
+- **Container isolation** unchanged from Phase 6 and re-reviewed: capabilities dropped, read-only root, memory/CPU/pid limits, loopback publish, per-challenge network with masquerade and ICC disabled. Ownership guard added: stop, teardown and start refuse to remove or reuse objects that lack the `ctfsolve.instance` label; network reuse requires the isolation options. Known limitation: the container can reach the bridge gateway, so a host service bound to 0.0.0.0 is reachable from a challenge.
+- **Credentials.** Admin token used only in headers and for account creation or seeding. Participant and benchmark stores hold only `{name, token}`, mode 0600, parent dir 0700. Stored tokens are validated on use and the account is recreated if invalid; name-taken triggers a password reset via the admin API.
+- **Publish hardening.** `ctfd_id` is persisted only after the flag and uploads succeed. A failed create or upload deletes the half-made challenge. A failed delete is reported, and a live orphan with the same name is reported as a candidate and skipped rather than duplicated.
+- **Audit redaction** tested in `tests/test_phase5.py`; the report viewer also hides flag- and token-shaped strings in audit entries.
+- **Operations scripts.** `scripts/up.sh`, `down.sh`, `backup.sh`, `restore.sh`, `clean.sh` (dry-run default), `test.sh`. Backup verified: SHA256SUMS valid, no `.env`, modes 600/700. Backup contains the DB dump, uploads and the evaluator flags file (intended, mode 600). Restore verified only on tampered copies (refuses without `--yes`, refuses on checksum mismatch). Not run against the live lab. `down.sh` not run against the live lab.
+- **Retention.** `clean.sh` removes old benchmark run dirs and unlabelled-by-label instances after the age threshold. Its "keep latest run" rule is picked by directory mtime and needs your confirmation before `--apply`.
+- **Token and cost accounting.** Reported as API-equivalent value from CLI usage fields, never as subscription consumption. Viewer labels it that way and shows "not recorded" for missing fields.
+- **Stateless and resume** configurations preserved (rungs unchanged).
+- **apletgpt-at-home** remains BLOCKED under the hardened profile. No modified fixture was created. Viewer does not yet show a blocked state (the manifest has no field for it).
+
+### Phase 9: complete personal local platform
+- CTFd remains the platform for browsing, attachments, submission and solve tracking. Nothing replaced.
+- **Static viewer** `python3 -m ctfsolve report --out runtime/report` → `runtime/report/index.html` (offline, no scripts from elsewhere). Sections: challenge browser with search and category filter (80 rows: 56 published, 18 draft, 6 duplicate); import status with all 37 skipped entries and reasons; benchmark results per run; token and cost report (API-equivalent label); execution audit (27 files, last 20 entries shown, redacted); model configuration with key/token/secret/password fields stripped; local control commands as text. The viewer never reads evaluator files, `answers.json` or `.env`. Leak check: 61 known flag values, none present in the generated HTML.
+- **Not shown:** the blocked state for apletgpt (see above); instance status (instance state lives in Docker labels; shown as commands only).
+- **Local-only.** CTFd bound to 127.0.0.1:8000; viewer is a file.
+
+### Verification (this phase)
+- Default suite: `env -u CTFD_TOKEN DOCKER_HOST=unix:///var/run/docker.sock python3 -m unittest discover -s tests -p "test_*.py"` → **214 tests, OK, 5 skipped** (the 5 skipped are the live platform tests, which need `CTFD_TOKEN`).
+- With `CTFD_TOKEN`: `tests.test_platform_live` 5 of 5 pass against the live lab; `tests.test_ctfd_integration` passes.
+- `python3 -m benchmarks.freeze --check` → manifest matches tree.
+- Live publish rerun: created 0, existing 56, updated 0, not_published 18, errors 0.
+- Sonnet independent review, two rounds (findings and re-verification), all findings addressed; details in `FINAL_REPORT.md`.
+
+### Not done / open
+- No full benchmark run, per instruction. Benchmark harness validated offline only.
+- `down.sh` and restore not run against the live lab.
+- 23 admin-account validation submissions not deleted (needs approval).
+- apletgpt blocked (needs decision: relaxed container profile, or a clearly labelled modified fixture).
+- `clean.sh --apply` retention rule needs confirmation.
+- GPT-6.2 external review: not performed; no access in this environment (Codex has been kept disabled).
