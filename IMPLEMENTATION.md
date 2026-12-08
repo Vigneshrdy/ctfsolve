@@ -592,3 +592,108 @@ Per-trial detail for the no-compaction pair:
 - Commands are recorded in the audit log now, so the Phase 4 "command text not stored" issue is resolved for pilots after this phase.
 - Global `ctfctl` / `search-writeups.sh` references still pending a decision. Not touched.
 - Full 43-challenge benchmark not run (per request).
+
+## Phase 6: CTF collection import, local instances, platform integration
+
+### 1. Housekeeping
+- Gitleaks, full history (36 commits at the time): no leaks. Working tree: one hit, `lab/ctfd/.env` (CTFd lab secrets). It is git-ignored and untracked.
+- Tracked files checked for runtime maps, audit logs, answer keys, databases and env files: none tracked.
+- Suite before push: 125 passing. Phase 5 commits pushed: `e18a001..e7f7208` on `origin/main`.
+
+### 2. Collection import
+Source: `~/ctf` (read only; nothing is written there). Three structured roots (`challenges/`, `no-mac/challenges/`, `tu/challenges/`), CTFd exports in `.ctf-work/`, L3mon verified flags in `writeups/README.md`, and the four Phase 5 fixtures.
+
+| Measure | Count |
+|---|---|
+| Discovered (records + skipped) | 117 (collection 113, fixtures 4) |
+| Unique challenges | 74 |
+| Duplicates (identical content, same title and attachment hashes) | 6 |
+| Importable and published | 56 (52 collection, 4 fixtures) |
+| Incomplete (not published) | 18 |
+| Skipped entries | 37 |
+| Deployable (local Dockerfile) | 1, not deployable under the hardened profile (see section 3) |
+
+Skipped, with the exact reason recorded in `manifest.json`:
+- 31 loose working folders (`ch*`, `undertow`, `larp`, ...): no README and no CTFd export.
+- 3 `.ctf-work` folders with free-text `challenge.txt` and working files, no metadata.
+- 2 `Challenge Index` READMEs: index pages, no `**Category:**` line.
+- 1 Dockerfile without a README (`no-mac/polypwn_work`): reported, not imported.
+
+Incomplete (not published), with reasons:
+- 13 with no known flag. These are tu "Unsolved, with leads" challenges and two CTFd exports (emulaSON, Passgen Epoch, Lemon Grove, Oracle's Lattice, No Return Address). No flag is invented.
+- 5 L3mon challenges known only from the writeups index (verified flag, no descriptor, no attachments, no points).
+
+Metadata rules:
+- Title, category, points, description, attachments, services and `Originally from` lines come from the README or export. Nothing is guessed.
+- Categories normalise to the platform set (`crypto`, `pwn`, `reverse`, `web`, `forensics`, `misc`, ...). The original label is kept, and `category_mapped` is false when the mapping fell back to `misc` (`Car`, 6 challenges).
+- `difficulty` is null everywhere: no source states it.
+- `author` comes from the CTFd `attribution` field (5 exports).
+- Flag provenance is recorded (`SOLVED_FLAGS.md` of `no-mac` or `tu`, the writeups index, or the fixture evaluator). The flag value is never written to the manifest.
+
+Solutions and writeups: 22 challenge folders contain `WRITEUP.md`, `solve.py` or `exploit.py`. They are copied to `private/<id>/` and never published. Attachments named like solutions are not published either.
+
+Deduplication: the content id is `sha256(normalised title | category | sorted attachment hashes)`, or the description hash if there are no attachments. Identical records keep one canonical copy, preferring the one with a known flag, then source order. The rest are marked `duplicate`.
+
+Idempotency: ids are content-derived, so rescans produce the same ids. CTFd ids already recorded in the manifest are kept. A rescan that once lost them produced six CTFd duplicates (found on the first live publish rerun). The cause was that a duplicate row shares its canonical record's id and overwrote the id map. The fix only lets canonical rows feed that map. A regression test covers it, and the six duplicates were removed (zero solves).
+
+Archives: nine declared attachments are archives (zip, tar.gz). Their member lists are recorded in the manifest. Extraction exists only as a guarded function that writes to an empty private directory; it rejects traversal, absolute paths, links and oversize members before writing anything. The participant copy stays byte-identical.
+
+Store layout (`runtime/ctf/`, git-ignored):
+- `manifest.json`: all records, status, reasons, archive listings, CTFd ids. No flags.
+- `evaluator/flags.json`: flag per canonical id, mode 0600.
+- `public/<id>/`: README-declared attachments, byte-identical copies (8.2 MB total).
+- `private/<id>/`: solutions and writeups.
+- `deploy/<id>/`: Dockerfile build context.
+
+### 3. Challenge instances
+Architecture: one container per challenge, only where a local Dockerfile exists. Static crypto, reverse and forensics challenges need no container, and no collection challenge has a compose file.
+- Each challenge gets its own bridge network with NAT and inter-container traffic disabled. The published port is bound to 127.0.0.1 only.
+- The container drops all capabilities, sets no-new-privileges, uses a read-only root with a 64 MB tmpfs `/tmp`, and has memory (256 MB), CPU (0.5) and pid (128) limits and a restart policy of `no`.
+- Lifecycle: build, start, stop, restart, reset (fresh container from the same image), status, health (TCP probe on the published port), teardown, and cleanup (removes labelled instances older than a given age, with their networks). State lives in Docker labels.
+- Flags: if a Dockerfile copies `flag.txt` that the collection does not contain, the known flag is written into a temporary copy of the build context. The deploy directory is never modified.
+
+Verified by `tests/test_instances.py` (6 tests): start, health, restart, reset and stop work; a container cannot connect to 1.1.1.1 (blocked); the injected flag reaches the image while the deploy directory stays unchanged; cleanup removes the container and network; malformed ids are rejected.
+
+Deployable challenge `apletgpt-at-home` (`pwn.red/jail` base):
+- `docker pull pwn.red/jail` succeeds (digest `sha256:ee52ad5f…`). The image builds.
+- Starting it fails: the `redpwn/jail` wrapper runs `nsjail` with cgroup and namespace setup (`unshare cgroup: operation not permitted`). The hardened profile drops those capabilities. The wrapper's own settings (`JAIL_PORT` 5000, `JAIL_MEM`, `JAIL_PIDS`, `JAIL_CPU`, `JAIL_TIME`) do not switch the cgroup setup off.
+- Status: not deployable under the hardened profile. The two options both need your decision:
+  (a) add `SYS_ADMIN` and an unconfined seccomp profile for this one container, which weakens isolation, or
+  (b) replace the jail launcher with a plain TCP wrapper, which changes the challenge deployment.
+- No other challenge in the collection has a local Dockerfile, so no other instances are possible.
+
+### 4. Platform integration
+The existing local CTFd (`127.0.0.1:8000`) is the only platform. Imported challenges are ordinary CTFd challenges, so category filtering, search, attachment download, submission and solve tracking are CTFd's own.
+- Publishing (`ctfsolve/ctf_import.py`, `ctfsolve/ctfd_admin.py`): creates each importable challenge once, then its static flag and public attachments. Re-running creates nothing (verified: second run 0 created, 56 existing). Each new id is persisted before the next call.
+- Name collisions get a `[source]` suffix rather than being merged. Incomplete challenges are never created.
+- Validation account (`ctfsolve/ctfd_participant.py`): a normal player account created with the admin token, logged in through the login form, with an API token issued. Its credentials live in `runtime/ctf/participant.json` (mode 0600). Live tests run as this account, not as admin.
+- Instance status is not shown in CTFd. It is available through `python3 -m ctfsolve instance status|health <id>`.
+- Limitation: static flags are stored in CTFd, and the admin token can read them. The separation between evaluator answers and the solver is by convention and file permissions. The solver only uses `POST /api/v1/challenges/attempt`.
+- CTFd rate-limits attempts (HTTP 429). The client backs off and retries instead of failing.
+
+### 5. Validation
+Live run, participant account, 56 published challenges (`tests/test_platform_live.py`, 5 tests, all passing):
+- Every published challenge is visible in its category.
+- No duplicate challenge names on the platform.
+- Every published attachment downloads with the same SHA-256 as the source.
+- Every published challenge accepts its evaluator flag and records solved status for the player.
+- On the four Phase 5 fixtures: wrong flag returns `incorrect`, the correct flag returns `correct`, a repeat returns `already_solved`.
+
+Offline regression tests (`tests/test_ctf_import.py`, 24 tests): category normalisation and fallback, point and service parsing, index READMEs skipped, known-flag table shapes, verified-flag table only, duplicate collapse with flagged canonical copy, flags kept out of the manifest, evaluator file mode 0600, traversal attachments refused, solutions kept private, rescan idempotency, the duplicate-id regression, loose folders reported, publish creating once, public copies byte-identical, and the archive guards (traversal, absolute path, symlink, non-empty destination).
+
+Whole suite: 160 tests. Five live tests skip without `CTFD_TOKEN`; with the token they pass (above).
+
+### 6. Limitations and open items
+- The apletgpt instance is blocked (section 3). Decision needed: option (a) or (b).
+- 17 records are per-team handouts. Their flags match the copy recorded in `SOLVED_FLAGS.md`. A re-downloaded handout from another team will not validate.
+- Services listed in the collection are external hosts that this lab cannot reach. They appear in the challenge description only.
+- Difficulty is unknown for every challenge. The `Car` category is a fallback to `misc`.
+- Writeups for L3mon challenges are not published. Their five challenges have no descriptor, so they stay incomplete.
+- Loose folders (31) are reported but not imported. Recovering them needs per-folder decisions.
+- The live tests submit real flags as the validation account. That leaves solved state in the local CTFd, reset by deleting that account.
+- Commit note: commit `0479f5e` ships the collection test file, which imports the importer added in the following commit. The history builds in order, but the test file is not runnable at `5d2f900` alone.
+
+### 7. Not done
+- Full 43-challenge model benchmark (not run, per request).
+- Global `ctfctl` / `search-writeups.sh` references (untouched).
+- Phase 6 commits are not pushed (`origin/main` is at `e7f7208`). Push on request.
