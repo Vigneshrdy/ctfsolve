@@ -187,6 +187,21 @@ class CompactionStabilityTest(unittest.TestCase):
         self.assertLessEqual(every_four, 3)
 
 
+class ActionSchemaTest(unittest.TestCase):
+    """Fix 6: only `tool` is required, so a minimal action must still parse into the right tool call."""
+
+    def test_minimal_bash_action_becomes_tool_call(self):
+        turn = cli_backends.action_to_turn({"tool": "bash", "cmd": "ls /challenge"}, call_id="c",
+                                           usage=Usage(), model="m", meta={}, wall_s=0.0)
+        self.assertEqual(turn.tool_calls[0].name, "bash")
+        self.assertEqual(turn.tool_calls[0].args, {"cmd": "ls /challenge"})
+
+    def test_empty_fields_are_dropped_from_args(self):
+        turn = cli_backends.action_to_turn({"tool": "submit_flag", "flag": "CTF{a}", "cmd": "", "start": 0},
+                                           call_id="c", usage=Usage(), model="m", meta={}, wall_s=0.0)
+        self.assertEqual(turn.tool_calls[0].args, {"flag": "CTF{a}"})
+
+
 class ResumeCostTest(unittest.TestCase):
     """Fix 5: resume-mode cost is a running session total. Per-call cost must be the difference, or the
     sum over a session overcounts (Phase 2 and Phase 4 resume cost figures were affected)."""

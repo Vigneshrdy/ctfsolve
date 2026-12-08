@@ -34,7 +34,8 @@ ACTION_PROTOCOL = (
 
 
 def build_action_schema(tool_names: list[str]) -> dict:
-    """One flat object. All fields required (strict-mode friendly); unused fields are "" or 0."""
+    """One flat object. Only `tool` is required. Measured (Phase 4 probe): when every field was required the
+    model filled all of them, about 590 output tokens per call versus about 110 with only `tool` required."""
     names = list(dict.fromkeys(list(tool_names) + ["give_up"]))
     return {
         "type": "object", "additionalProperties": False,
@@ -44,7 +45,7 @@ def build_action_schema(tool_names: list[str]) -> dict:
             "end": {"type": "integer"}, "kind": {"type": "string"}, "summary": {"type": "string"},
             "flag": {"type": "string"}, "reason": {"type": "string"},
         },
-        "required": ["tool", "cmd", "sha256", "start", "end", "kind", "summary", "flag", "reason"],
+        "required": ["tool"],
     }
 
 

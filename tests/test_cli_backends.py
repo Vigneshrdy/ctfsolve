@@ -207,7 +207,7 @@ class SchemaTest(unittest.TestCase):
     def test_schema_is_strict_and_enumerates_tools(self):
         s = build_action_schema(["bash", "read_skill"])
         self.assertFalse(s["additionalProperties"])
-        self.assertEqual(set(s["required"]), set(s["properties"]))
+        self.assertEqual(s["required"], ["tool"])  # other fields are optional: fewer filler tokens per call
         self.assertIn("give_up", s["properties"]["tool"]["enum"])
 
     def test_render_skips_assistant_when_asked(self):
