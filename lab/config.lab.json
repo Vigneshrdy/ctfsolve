@@ -1,0 +1,18 @@
+{
+  "work_root": "../data/work",
+  "blob_root": "../data/blobs",
+  "db_path": "../data/ctfsolve.sqlite",
+  "skills_root": "/home/headcracked/.claude/skills",
+  "sandbox": {"image": "ubuntu:24.04", "network": "none", "memory": "512m", "cpus": "1", "pids": 128},
+  "rungs": [
+    {"name": "r0", "provider": "anthropic", "model": ""}
+  ],
+  "stall_turns": 6,
+  "compact_after": 6,
+  "prompt_cache": true,
+  "shape_outputs": true,
+  "dedupe_repeats": true,
+  "limits": {"max_tokens": 200000, "max_usd": 0.5, "max_turns": 25, "max_wall_s": 600},
+  "prices": {},
+  "lab_allowed_hosts": ["127.0.0.1", "localhost"]
+}

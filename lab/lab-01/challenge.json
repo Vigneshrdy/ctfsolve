@@ -1,0 +1,12 @@
+{
+  "id": "lab-01",
+  "name": "Base64 warmup",
+  "category": "misc",
+  "description": "Recover the flag from the file.",
+  "files": [
+    "files/data.txt"
+  ],
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "points": 100,
+  "platform_id": "40"
+}
