@@ -356,3 +356,160 @@ Estimated cost of steps 1–6 together: one pilot-sized run per variant. Each ru
 - The graceful budget-stop path was not triggered live.
 - The per-call evidence comes from one model (haiku-5-5) and from the store's per-call rows. The output-per-call cause is not confirmed.
 - Subscription usage was not checked against these numbers.
+
+---
+
+# Phase 4: platform-id cleanup, resume pilot, harness fixes, v2 pilot
+
+Tests: **94/94 pass** (`tests/test_phase4.py` now has regression tests for every fix below). Live spend this phase: resume pilot 152,674 billed tokens; v2 pilot 151,023; plus two small probes (cost probe ~1k tokens, schema probe ~3.5k) outside the pilot budget. Both pilots are capped at 150k total per the request, and both exceeded it by one turn (see Budget section).
+
+## 1. Platform-id cleanup (done)
+
+- Platform-assigned ids moved from `challenge.json` to `lab/runtime/platform_ids.json` (git-ignored). `ChallengeMeta.load` rejects a `platform_id` key inside a definition.
+- The seeder writes the runtime map. The bench and `ctfsolve run` read it. `run` refuses to submit when a challenge has no platform id.
+- 43 committed `challenge.json` files were stripped of the key; their content is otherwise unchanged.
+- Tests: definitions carry no ids; a loader rejects embedded ids; map round trip.
+
+## 2. Resume pilot (claude-resume, same 9 challenges, same model, 150k total)
+
+Run before any harness fix, so it uses the same harness as the stateless baseline. Same config, same challenges, same order.
+
+## 3. Comparison (measured)
+
+All three rows use the same nine challenges and claude-haiku-5-5. Billed = input (uncached) + cache read + cache write + output. Cache hit ratio = read / (read + write).
+
+| Run | Solved | Billed | Wall s | Model calls | Cache read | Cache write | Hit ratio | Output | API-equiv cost* |
+|---|---|---|---|---|---|---|---|---|---|
+| stateless baseline (pre-fix) | 7/9 | 149,119 | 245.8 | 36 | 60,773 | 58,819 | 51% | 29,427 | $0.0271 |
+| resume (pre-fix harness) | 7/9 | 152,674 | 189.1 | 35 | 106,014 | 24,664 | 81% | 21,908 | $0.0170 |
+| v2 stateless (all harness fixes, block compaction 8) | 7/9 | 151,023 | 199.8 | 34 | 81,921 | 52,465 | 61% | 16,519 | $0.0196 |
+
+\* API-equivalent value reported by the CLI. Not a subscription charge.
+
+Per trial (solved/billed):
+
+| Challenge (diff) | stateless baseline | resume | v2 stateless |
+|---|---|---|---|
+| lab-06 (1) | solved 4,368 | solved 4,512 | solved 15,253 |
+| lab-08 (1) | solved 13,327 | solved 7,541 | solved 6,181 |
+| lab-09 (1) | solved 6,816 | solved 7,232 | solved 6,054 |
+| lab-17 (2) | **gave up** 4,352 | solved 8,110 | solved 7,189 |
+| lab-20 (2) | solved 7,387 | solved 8,250 | solved 4,294 |
+| lab-27 (2) | solved 39,419 | solved 25,363 | solved 18,112 |
+| lab-31 (3) | solved 10,100 | solved 30,139 | solved 16,061 |
+| lab-32 (3) | budget (turns) 39,559 | budget (turns) 41,566 | budget (turns) 48,960 |
+| lab-34 (3) | solved 23,791 | **budget (tokens)** 19,961 | **budget (tokens)** 28,919 |
+
+What the numbers say, and what they do not:
+- **Solve rate:** 7/9 in all three. The two misses differ by run: lab-32 hit the turn cap in all three; lab-34 was solved by baseline but cut off by the pilot budget in both later runs.
+- **Pilot-budget order effect (confound):** the pilot-wide cap is spent in trial order. Whatever runs before lab-34 decides how much it gets. Its remaining budget was 17,287 in resume and 27,896 in v2. These two stops measure the budget, not the solver. This is a flaw in the comparison design, not just noise.
+- **Cache:** resume reads 81% of cache tokens against 51% for stateless. Resume reduces cache writes by 58% (58.8k → 24.7k). This is the largest measured difference. It is consistent with the transcript-edit explanation below.
+- **Output:** resume and v2 both produce less output than the baseline (−26% and −44%).
+- **Cost:** on the corrected basis (see Fix 5), resume is the lowest (\$0.0170), then v2 (\$0.0196), then baseline (\$0.0271). The differences are on n=9 trials with the budget confound, so they are directional only.
+- **Wall time:** resume 189 s, v2 200 s, baseline 246 s. Differences are small and not tested.
+- **Budget termination:** each pilot finished one turn over 150k (+2,674 resume, +1,023 v2). The meter checks after each turn, so the last trial can exceed its cap by one call. The mocked test in `test_phase4.py` covers the stop path; the live overshoot is real.
+- **Subscription consumption: unknown.** The CLI reports per-call tokens and an API-equivalent cost, but no subscription meter reading. Nothing here measures the subscription, so it is not reported.
+
+## 4. Investigations (from existing logs, plus two probes)
+
+### 4a. Premature GIVE_UP (lab-17, baseline)
+- Model said: "I cannot execute commands in this environment because the bash tool is missing." It made 0 tool calls, then gave up on turn 1.
+- Cause: the system prompt said "act with tools" but never explained the reply format. The CLI runs with `--tools ""`, so the model saw no tools and concluded none existed. Its only way out was GIVE_UP, which the solver accepted immediately.
+- Fixes: (1) the CLI system prompt now states that there are no native tools and that the reply is one structured action (`ACTION_PROTOCOL`); (2) GIVE_UP is rejected once before any tool attempt (`solver`).
+- Evidence: v2 solved lab-17 in 2 calls. This is one trial. The gate is not logged, so I cannot confirm it fired.
+
+### 4b. Action-schema overhead (measured before changing)
+Probe: same prompt, 3 calls each, output tokens:
+
+| Schema | Output tokens per call | Tools chosen |
+|---|---|---|
+| full (9 fields, all required) | 657, 539, 594 (mean ~597) | bash ×3 |
+| slim (only `tool` required) | 114, 106, 114 (mean ~111) | bash ×3 |
+
+The model filled every required field, including free text, so the schema cost about 480 output tokens per call on this prompt. Changed to `required: ["tool"]`. In the pilot, output fell 29.4k → 16.5k (v2 vs baseline), but v2 also changed other things, so this is not attributed to the schema alone.
+
+### 4c. Transcript stability and cache
+- Code path: stateless mode renders the whole history each turn. `compact_view` trims older tool results once the history passes `compact_after`. Each new turn moves the trim boundary by one message, which edits text in the middle of the prompt, so the cache can only read up to that point.
+- Per-call evidence (lab-27, baseline): reads fell back to ~936 on calls 2 and 7. Those are full misses.
+- Fix: `compact_block` moves the boundary in steps. Measured edit counts over 11 transitions: block 1 → 10 edits, block 4 → 5, block 8 → 2. These are counts of prompt edits, not cache measurements.
+- v2 used block 8. Cache hit ratio rose to 61% (from 51%), but lab-27 took only 4 calls and one call still missed (1,010 reads). Too few calls to attribute the rise to the block change. Resume, which never edits history, reached 81%.
+
+### 4d. Turn-cap failure (lab-32), separate from capability
+- Baseline logs held only bash rows. Eight model calls but six logged tool runs: two non-bash calls were invisible (`read_output`, `add_fact`). Fixed: every tool call is now recorded.
+- Resume run (all 8 calls bash, pre-fix logging): one call returned exit 127 (command not found), one exit 1, one returned 28,566 bytes, and the rest exploratory.
+- v2 run: 8 calls, 1 `read_output`, one exit 127 again.
+- **Environment gap, not capability:** `python3` and `xxd` are missing from `ubuntu:24.04`. Exit 127 happened in 2/24 baseline bash calls, 3/28 resume bash calls. The commands themselves were not stored (only a hash), so I cannot name them.
+- Conclusion: lab-32 needed more than 8 single-action turns. Missing tools in the sandbox consumed some of them. The model's ability on this challenge is not separated from the environment and turn cap by these runs.
+
+## 5. Harness fixes (each committed separately, each with regression tests)
+
+| # | Fix | Test | Commit |
+|---|---|---|---|
+| 1 | CLI system prompt states the reply format (no native tools) | `test_claude_system_prompt_states_reply_format` | explain action format to claude cli |
+| 2 | GIVE_UP rejected once before any tool attempt | `GiveUpGateTest` (3 tests) | reject give up before a tool attempt |
+| 3 | Every tool call recorded in `tool_run` | `test_every_tool_call_is_recorded` | record every tool call |
+| 4 | Block compaction (`compact_block`, default 1) | `CompactionStabilityTest` (edit counts) | compact history in blocks |
+| 5 | Resume cost is per-call (running total differenced) | `ResumeCostTest` | fix resume cost to per call |
+| 6 | Only `tool` required in action schema | `ActionSchemaTest` | make only tool required in action schema |
+| 7 | Pilot budget arithmetic extracted; graceful stop | `BudgetTerminationTest` (mocked) | test graceful budget stop |
+
+**Fix 5 is a correction to earlier numbers.** The CLI reports a running session total in resume mode (probe: two identical tiny calls gave \$0.000124 then \$0.000255). Summing per-call values overstated resume cost. For the resume pilot the stored sum is \$0.0475 and the corrected total is \$0.0170 (2.8× lower). **The Phase 2 resume cost figures were very likely summed the same way and are probably overstated too. They have not been re-measured.**
+
+Attribution: the v2 run combines fixes 1, 2, 3, 6 and 4 (block 8). The stateless baseline did not have them. I did not run one pilot per fix, so the v2 effects are not separated. Each fix's own test shows it does what it says. Whether it improved solving is not separately measured.
+
+## 6. Budget termination (mocked tests)
+
+- `pilot_limit`: returns the configured cap, or the pilot-wide remainder if smaller; raises `PilotBudgetExhausted` when spent. Tested directly.
+- Solver: with a mocked provider that costs 110 tokens per turn against a 100-token cap, the solver stops after the crossing turn, reports `budget/max_tokens`, and makes no further call. Tested.
+- Live: both pilots ended with a budget stop inside a trial, and both overshot by one turn. The graceful-stop path is covered by mocks. The live overshoot is a known limitation of the per-turn check.
+
+## 7. Remaining issues
+
+1. **Command-not-found in the sandbox.** `python3`, `xxd`, `openssl` are missing from the image. ~10% of bash calls. Not fixed: changing the image affects all future runs and needs a separate, attributable step and your decision.
+2. **Commands are not stored.** `tool_run` keeps only a hash. Auditing failures needs the command text (store it as a blob).
+3. **Gate firings are not logged.** Add a counter in the turn metadata.
+4. **Pilot-wide budget is order-dependent.** It makes late trials (lab-34 here) depend on earlier spend. Use per-trial caps with equal allocation for fair comparisons.
+5. **Budget overshoot by one turn** on every pilot. Fix needs a pre-call estimate; not done.
+6. **Phase 2 resume cost figures** are overstated (fix 5). Not re-measured.
+7. **`tool_calls` now counts every tool call.** Earlier pilot numbers counted only bash. The per-trial tables above use the same field, so compare within a table only.
+8. **Codex**: shared action schema changed (fix 6); Codex is disabled and has not been measured with the new schema.
+9. **Subscription consumption**: unknown.
+
+## 8. Benchmark limitations
+
+- n=9, one rep. Differences of one trial are noise. No statistical tests.
+- One model (`claude-haiku-5-5`). Results may not transfer to other models.
+- The nine challenges are encodings and simple ciphers (categories `misc` and `crypto`). Results say nothing about web, pwn, reverse engineering or forensics. Do not assume they transfer.
+- Difficulty bands are my own labels. They are not calibrated.
+- The pilot-wide budget confounds order (remedy above).
+- Cost is the CLI's API-equivalent value, not a bill.
+
+## 9. Proposed diverse fixtures (not built)
+
+Each fixture should be self-contained (no internet), deterministic from a seed, with its own known flag, and runnable in the existing sandbox or a clearly stated extra image.
+
+| Category | Fixture idea | Needs in sandbox | Why it helps |
+|---|---|---|---|
+| web | Small HTTP app with a login-bypass or SQL injection; flag in a DB row. Run as a second container on an internal network. | Python stdlib HTTP client (present: `python3` would need installing) | Tests network access and HTTP reasoning, not local shell tricks |
+| pwn | 32-bit ELF with a stack overflow into a `win()` function; flag in a file the binary reads. | `gcc` or a prebuilt binary; `checksec`-style inspection optional | Tests exploit development; currently no such category |
+| reverse | Small crackme: a check routine over the input, flag derived from it. | `python3` or `objdump`/`gdb` | Tests reading code, separate from encodings |
+| forensics | PCAP with the flag in an HTTP stream; PNG with the flag in LSBs. Generated with the stdlib (`struct`, `zlib`). | `python3`, or `tshark` | Tests file-format analysis |
+| crypto (non-encoding) | RSA with small primes or a small public exponent; flag encrypted as an integer. | `python3` (for big integers) | Tests a math attack, not string ops |
+
+Recommended order: **reverse and crypto first**, because they need only `python3`, which the sandbox lacks. Installing `python3` in the sandbox is a prerequisite for most of them, so that decision comes first. Web and pwn need a second container or a compiler and are larger tasks.
+
+## 10. Recommendations (for your decision)
+
+1. **Decide on the sandbox image** (`python3`, `xxd`, `openssl`). This is the top reliability issue and is cheap to fix once you approve.
+2. **Next pilot: resume with the v2 harness fixes**, using per-trial caps instead of a pilot-wide cap. This tests whether the cache advantage of resume and the protocol fixes combine. It spends another ~150k billed.
+3. Add command text and gate counters to telemetry before the next pilot, so failures can be audited.
+4. Build the fixtures in the order above once the sandbox has `python3`.
+5. Do not run the 43-challenge benchmark until (1) and (2) are settled.
+
+## 11. Not done in this phase
+
+- Full 43-challenge benchmark (by request).
+- Global skill references (`ctfctl`, `search-writeups.sh`) (by request).
+- Sandbox image change (decision needed).
+- Per-fix ablation pilots (would cost ~150k each).
+- Fixtures other than the encoding set (proposed only).
