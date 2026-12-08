@@ -102,7 +102,8 @@ def run_challenge(meta: ChallengeMeta, cfg: Config, adapter: PlatformAdapter | N
                           dedupe=cfg.dedupe_repeats, platform_id=meta.platform_id or meta.id)
         outcome = solve(meta=meta, ladder=ladder, toolbox=toolbox, meter=meter, store=store,
                         provider_for=provider_for, flag_format=flag_re.pattern,
-                        system_extra=skill_description(skill), compact_after=cfg.compact_after)
+                        system_extra=skill_description(skill), compact_after=cfg.compact_after,
+                        compact_block=cfg.compact_block)
 
     store.set_status(meta.id, outcome.status)
     report = {

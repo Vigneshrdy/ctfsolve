@@ -29,9 +29,15 @@ class Outcome:
     flag: str | None = None
 
 
-def compact_view(messages: list[dict], sha_by_id: dict[str, str], keep: int) -> list[dict]:
-    """Trim old long tool results to a pointer. The full text stays in the blob store (reversible)."""
+def compact_view(messages: list[dict], sha_by_id: dict[str, str], keep: int, block: int = 1) -> list[dict]:
+    """Trim old long tool results to a pointer. The full text stays in the blob store (reversible).
+
+    block > 1 moves the trim boundary in steps of `block` messages. Between steps the rendered prefix is
+    unchanged, so a prompt cache can keep reading it; with block=1 the boundary moves every turn.
+    """
     cut = max(0, len(messages) - keep)
+    if block > 1:
+        cut = (cut // block) * block
     view = []
     for i, m in enumerate(messages):
         if i < cut and isinstance(m.get("content"), list):
@@ -50,7 +56,7 @@ def compact_view(messages: list[dict], sha_by_id: dict[str, str], keep: int) -> 
 
 def solve(*, meta: ChallengeMeta, ladder: Ladder, toolbox: ToolBox, meter: Meter, store: Store,
           provider_for: Callable[[Rung], Provider], flag_format: str,
-          system_extra: str = "", compact_after: int = 6) -> Outcome:
+          system_extra: str = "", compact_after: int = 6, compact_block: int = 1) -> Outcome:
     system = SYSTEM.format(name=meta.name, category=meta.category, flag_format=flag_format)
     if system_extra:
         system += "\n" + system_extra
@@ -66,7 +72,7 @@ def solve(*, meta: ChallengeMeta, ladder: Ladder, toolbox: ToolBox, meter: Meter
         if reason:
             return Outcome("budget", reason)
         rung = ladder.rung
-        view = compact_view(messages, sha_by_id, compact_after) if compact_after else messages
+        view = compact_view(messages, sha_by_id, compact_after, compact_block) if compact_after else messages
         try:
             turn = provider_for(rung).turn(system, view, toolbox.schemas())
         except ProviderError as e:

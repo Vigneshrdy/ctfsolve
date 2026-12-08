@@ -158,5 +158,34 @@ class ToolLoggingTest(unittest.TestCase):
             self.assertEqual(names, ["bash", "add_fact", "submit_flag"])
 
 
+class CompactionStabilityTest(unittest.TestCase):
+    """Fix 4: with compact_block > 1 the trimmed prefix changes only at block boundaries, so the prompt
+    cache can keep reading earlier turns. Counts turns whose earlier rendered history changed."""
+
+    def changed_steps(self, block: int, turns: int = 14, keep: int = 6) -> int:
+        from ctfsolve.solver import compact_view
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "Begin."}]}]
+        sha = {}
+        for i in range(turns):
+            tid = f"t{i}"
+            msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": "bash",
+                                                           "input": {"cmd": "x"}}]})
+            msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid,
+                                                      "content": "y" * 600}]})
+            sha[tid] = "0" * 64
+        views = [compact_view(msgs[:n], sha, keep, block) for n in range(keep + 2, len(msgs) + 1, 2)]
+        return sum(1 for a, b in zip(views, views[1:]) if a != b[:len(a)])
+
+    # block counts messages; each turn adds two (action + result), so block=8 is one boundary per 4 turns.
+    def test_larger_blocks_edit_history_less_often(self):
+        every_turn = self.changed_steps(block=1)
+        every_two = self.changed_steps(block=4)
+        every_four = self.changed_steps(block=8)
+        self.assertGreaterEqual(every_turn, 9)   # the boundary moves each turn once trimming starts
+        self.assertLess(every_two, every_turn)
+        self.assertLess(every_four, every_two)
+        self.assertLessEqual(every_four, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
