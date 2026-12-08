@@ -1,0 +1,34 @@
+# credentials and tokens
+.env
+.env.*
+*.token
+*.key
+*.pem
+secrets/
+
+# CTF answers and captured flags (lab answer key is generated locally)
+answers.json
+flags.jsonl
+candidates.jsonl
+
+# runtime state: databases, blobs, work dirs, benchmark output
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+data/
+work/
+blobs/
+
+# local tool and editor state
+.claude/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.log
+
+# temporary artifacts
+tmp/
+*.tmp
+*.bak
