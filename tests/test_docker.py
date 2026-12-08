@@ -20,6 +20,8 @@ from ctfsolve.sandbox import DockerSandbox
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
 IMAGE = "ubuntu:24.04"
+# Fixed platform ids for hermetic tests. The real map lives in git-ignored lab/runtime/.
+PLATFORM = {"lab-01": "1", "lab-02": "2", "lab-03": "3"}
 
 
 def docker_ok() -> bool:
@@ -113,11 +115,10 @@ class EndToEndTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def run_with(self, cid, turns, answers):
-        meta = ChallengeMeta.load(LAB / cid / "challenge.json")
+        meta = ChallengeMeta.load(LAB / cid / "challenge.json", platform_ids=PLATFORM)
         provider = ScriptedProvider(turns)
         # Answers are keyed by the platform id (CTFd numeric id), as the real platform would see it.
-        adapter = FakeAdapter({ChallengeMeta.load(LAB / k / "challenge.json").platform_id: v
-                               for k, v in answers.items()})
+        adapter = FakeAdapter({PLATFORM[k]: v for k, v in answers.items()})
         report = run_challenge(meta, self.cfg, adapter, provider_for=lambda rung: provider)
         return report, adapter, provider
 
@@ -132,8 +133,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(report["status"], "solved")
         self.assertEqual(report["totals"]["model_calls"], 2)
         self.assertEqual(report["totals"]["tool_calls"], 1)
-        platform_id = ChallengeMeta.load(LAB / "lab-01" / "challenge.json").platform_id
-        self.assertEqual(adapter.submissions, [(platform_id, flag)])
+        self.assertEqual(adapter.submissions, [(PLATFORM["lab-01"], flag)])
         flags = (self.tmp / "work" / "lab-01" / "flags.jsonl").read_text()
         self.assertIn(flag, flags)
         candidates = (self.tmp / "work" / "lab-01" / "candidates.jsonl").read_text()
@@ -153,7 +153,7 @@ class EndToEndTest(unittest.TestCase):
 
     def test_turn_budget_stops_the_run(self):
         turns = [Turn("", (ToolCall("t1", "bash", {"cmd": "echo hi"}),), Usage(input=10, output=5), "m-scripted")] * 3
-        meta = ChallengeMeta.load(LAB / "lab-03" / "challenge.json")
+        meta = ChallengeMeta.load(LAB / "lab-03" / "challenge.json", platform_ids=PLATFORM)
         from dataclasses import replace
         from ctfsolve.budget import Limits
         cfg = replace(self.cfg, limits=Limits(max_turns=1))

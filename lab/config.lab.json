@@ -14,5 +14,6 @@
   "dedupe_repeats": true,
   "limits": {"max_tokens": 200000, "max_usd": 0.5, "max_turns": 25, "max_wall_s": 600},
   "prices": {},
+  "platform_ids": "runtime/platform_ids.json",
   "lab_allowed_hosts": ["127.0.0.1", "localhost"]
 }

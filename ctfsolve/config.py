@@ -40,6 +40,7 @@ class Config:
     prompt_cache: bool = True
     shape_outputs: bool = True
     dedupe_repeats: bool = True
+    platform_ids: Path | None = None  # runtime map of platform-assigned challenge ids
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -83,4 +84,5 @@ class Config:
             prompt_cache=bool(raw.get("prompt_cache", True)),
             shape_outputs=bool(raw.get("shape_outputs", True)),
             dedupe_repeats=bool(raw.get("dedupe_repeats", True)),
+            platform_ids=p(raw["platform_ids"]) if raw.get("platform_ids") else None,
         )

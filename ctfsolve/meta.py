@@ -26,7 +26,7 @@ class ChallengeMeta:
     platform_id: str | None = None  # the platform's own id (e.g. CTFd numeric id); defaults to id
 
     @classmethod
-    def load(cls, path: Path) -> "ChallengeMeta":
+    def load(cls, path: Path, platform_ids: dict[str, str] | None = None) -> "ChallengeMeta":
         path = Path(path)
         raw = json.loads(path.read_text())
         for key in ("id", "name", "category", "description"):
@@ -36,10 +36,13 @@ class ChallengeMeta:
             raise ValueError(f"{path}: id must match {ID_RE.pattern}")
         if raw["category"] not in CATEGORIES:
             raise ValueError(f"{path}: category must be one of {CATEGORIES}")
+        if "platform_id" in raw:
+            # Platform ids are runtime state (see platform_ids.py); a definition must not carry one.
+            raise ValueError(f"{path}: remove platform_id; it is kept in the runtime platform map")
         return cls(
             id=raw["id"], name=raw["name"], category=raw["category"],
             description=raw["description"], files=tuple(raw.get("files", [])),
             dir=path.parent.resolve(), flag_format=raw.get("flag_format"),
             connection=raw.get("connection"), points=int(raw.get("points", 0)),
-            platform_id=str(raw["platform_id"]) if raw.get("platform_id") is not None else None,
+            platform_id=(platform_ids or {}).get(raw["id"]),
         )

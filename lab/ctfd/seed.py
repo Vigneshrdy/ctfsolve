@@ -38,11 +38,16 @@ def upload(challenge_id: int, path: Path) -> None:
         r.read()
 
 
-def write_platform_id(cid: str, platform_id: int) -> None:
-    path = LAB / cid / "challenge.json"
-    meta = json.loads(path.read_text())
-    meta["platform_id"] = str(platform_id)
-    path.write_text(json.dumps(meta, indent=2) + "\n")
+RUNTIME_MAP = LAB / "runtime" / "platform_ids.json"  # git-ignored: platform-assigned ids, rewritten on seed
+
+
+def read_platform_ids() -> dict:
+    return json.loads(RUNTIME_MAP.read_text()) if RUNTIME_MAP.exists() else {}
+
+
+def save_platform_ids(ids: dict) -> None:
+    RUNTIME_MAP.parent.mkdir(parents=True, exist_ok=True)
+    RUNTIME_MAP.write_text(json.dumps(dict(sorted(ids.items())), indent=2) + "\n")
 
 
 def reset_lab() -> None:
@@ -57,10 +62,11 @@ def reset_lab() -> None:
 def main():
     answers = json.loads((LAB / "answers.json").read_text())
     by_name = {c["name"]: c["id"] for c in call("GET", "/api/v1/challenges")["data"]}
+    ids = read_platform_ids()
     for cid, flag in answers.items():
         meta = json.loads((LAB / cid / "challenge.json").read_text())
         if meta["name"] in by_name:
-            write_platform_id(cid, by_name[meta["name"]])
+            ids[cid] = str(by_name[meta["name"]])
             print(f"exists: {meta['name']} (id {by_name[meta['name']]})")
             continue
         created = call("POST", "/api/v1/challenges", {
@@ -70,8 +76,9 @@ def main():
                                        "data": ""})
         for rel in meta["files"]:
             upload(created["id"], LAB / cid / rel)
-        write_platform_id(cid, created["id"])
+        ids[cid] = str(created["id"])
         print(f"seeded: {meta['name']} (id {created['id']})")
+    save_platform_ids(ids)
 
 
 if __name__ == "__main__":

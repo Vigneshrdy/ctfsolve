@@ -8,6 +8,5 @@
   "flag_format": "CTF\\{[^{}\\s]+\\}",
   "files": [
     "files/data.txt"
-  ],
-  "platform_id": "54"
+  ]
 }

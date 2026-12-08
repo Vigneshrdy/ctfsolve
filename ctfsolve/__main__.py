@@ -17,6 +17,7 @@ from .adapter import CTFdAdapter
 from .cli_backends import detect
 from .config import Config
 from .meta import ChallengeMeta
+from .platform_ids import read_map
 from .runner import run_challenge
 from .wizard import PROVIDERS, SESSIONS, WizardError, validate, write
 
@@ -52,7 +53,10 @@ def cmd_run(args) -> int:
     if not url:
         print("error: no CTFd URL (pass --ctfd-url or run init)", file=sys.stderr)
         return 2
-    meta = ChallengeMeta.load(args.challenge / "challenge.json")
+    meta = ChallengeMeta.load(args.challenge / "challenge.json", platform_ids=read_map(cfg.platform_ids))
+    if meta.platform_id is None:
+        print(f"error: no platform id for {meta.id} in the runtime map; seed the platform first", file=sys.stderr)
+        return 2
     token = os.environ.get(token_env)
     if not token:
         print(f"error: ${token_env} is not set", file=sys.stderr)

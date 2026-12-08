@@ -19,6 +19,7 @@ candidates.jsonl
 data/
 work/
 blobs/
+runtime/
 
 # local tool and editor state
 .claude/

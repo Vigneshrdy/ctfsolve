@@ -30,6 +30,7 @@ from ctfsolve.cli_backends import detect
 from ctfsolve.config import Config
 from ctfsolve.ladder import Rung
 from ctfsolve.meta import ChallengeMeta
+from ctfsolve.platform_ids import read_map
 from ctfsolve.runner import run_challenge
 
 HERE = Path(__file__).resolve().parent
@@ -285,7 +286,8 @@ def main() -> int:
             limit = min(limit, remaining)
         seed.reset_lab()
         seed.main()
-        meta = ChallengeMeta.load(LAB / cid / "challenge.json")  # reload: seeding assigns platform ids
+        meta = ChallengeMeta.load(LAB / cid / "challenge.json",  # ids are re-read after each seed
+                                  platform_ids=read_map(LAB / "runtime" / "platform_ids.json"))
         raw = json.loads((LAB / cid / "challenge.json").read_text())
         trial = out / f"{config_name}__{cid}__r{rep}"
         cfg = replace(base, work_root=trial / "work", db_path=trial / "state.sqlite",

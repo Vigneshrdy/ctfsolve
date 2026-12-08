@@ -16,12 +16,14 @@ from ctfsolve.adapter import CTFdAdapter
 from ctfsolve.config import Config
 from ctfsolve.meta import ChallengeMeta
 from ctfsolve.models import ScriptedProvider, ToolCall, Turn, Usage
+from ctfsolve.platform_ids import read_map
 from ctfsolve.runner import run_challenge
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
 BASE = "http://127.0.0.1:8000"
 ENV_FILE = LAB / "ctfd" / ".env"
+RUNTIME = LAB / "runtime" / "platform_ids.json"
 
 
 def lab_token():
@@ -73,11 +75,11 @@ class CTFdIntegrationTest(unittest.TestCase):
             self.assertIn(expected, names)
 
     def test_wrong_flag_is_incorrect_on_real_platform(self):
-        meta = ChallengeMeta.load(LAB / "lab-02" / "challenge.json")
+        meta = ChallengeMeta.load(LAB / "lab-02" / "challenge.json", platform_ids=read_map(RUNTIME))
         self.assertEqual(self.adapter.submit(meta.platform_id, "CTF{definitely_wrong_0}"), "incorrect")
 
     def test_solve_verified_by_real_platform(self):
-        meta = ChallengeMeta.load(LAB / "lab-01" / "challenge.json")
+        meta = ChallengeMeta.load(LAB / "lab-01" / "challenge.json", platform_ids=read_map(RUNTIME))
         flag = json.loads((LAB / "answers.json").read_text())[meta.id]
         turns = [
             Turn("", (ToolCall("t1", "bash", {"cmd": "base64 -d /challenge/files/data.txt"}),),

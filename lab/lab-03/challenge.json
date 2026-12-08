@@ -7,6 +7,5 @@
     "files/data.txt"
   ],
   "flag_format": "CTF\\{[^{}\\s]+\\}",
-  "points": 100,
-  "platform_id": "42"
+  "points": 100
 }
