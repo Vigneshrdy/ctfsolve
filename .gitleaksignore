@@ -1,0 +1,3 @@
+# Synthetic placeholder planted in tests/test_report.py (not a credential). Checked against the lab admin
+# token and all stored player tokens: no match. Replaced in 9cf4425. History intentionally not rewritten.
+039868149e258370b538921d66c8340c352511c9:tests/test_report.py:generic-api-key:12
