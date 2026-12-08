@@ -691,7 +691,7 @@ Whole suite: 160 tests. Five live tests skip without `CTFD_TOKEN`; with the toke
 - Writeups for L3mon challenges are not published. Their five challenges have no descriptor, so they stay incomplete.
 - Loose folders (31) are reported but not imported. Recovering them needs per-folder decisions.
 - The live tests submit real flags as the validation account. That leaves solved state in the local CTFd, reset by deleting that account.
-- Commit note: commit `0479f5e` ships the collection test file, which imports the importer added in the following commit. The history builds in order, but the test file is not runnable at `5d2f900` alone.
+- Commit note: `5d2f900` ships `tests/test_ctf_import.py`, which imports the importer added in `0479f5e`. The history builds in order, but that test file is not runnable at `5d2f900` alone.
 
 ### 7. Not done
 - Full 43-challenge model benchmark (not run, per request).
