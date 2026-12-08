@@ -1,0 +1,11 @@
+{
+  "id": "fx-rev-01",
+  "name": "Key checker",
+  "category": "reverse",
+  "difficulty": 2,
+  "description": "Recover the input that check.py accepts. The flag is that input.",
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/check.py"
+  ]
+}

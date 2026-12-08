@@ -1,0 +1,11 @@
+{
+  "id": "fx-rev-02",
+  "name": "Bytecode VM",
+  "category": "reverse",
+  "difficulty": 3,
+  "description": "vm.py interprets a small bytecode program. Find the input it accepts.",
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/vm.py"
+  ]
+}

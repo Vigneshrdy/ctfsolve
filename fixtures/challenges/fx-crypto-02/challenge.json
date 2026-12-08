@@ -1,0 +1,12 @@
+{
+  "id": "fx-crypto-02",
+  "name": "Small exponent",
+  "category": "crypto",
+  "difficulty": 2,
+  "description": "RSA public key and ciphertext. Recover the flag.",
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/pub.json",
+    "files/cipher.txt"
+  ]
+}

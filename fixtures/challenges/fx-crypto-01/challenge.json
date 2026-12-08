@@ -1,0 +1,11 @@
+{
+  "id": "fx-crypto-01",
+  "name": "Repeating key",
+  "category": "crypto",
+  "difficulty": 2,
+  "description": "A message was XORed with a short repeating key. Recover the flag.",
+  "flag_format": "CTF\\{[^{}\\s]+\\}",
+  "files": [
+    "files/cipher.hex"
+  ]
+}
