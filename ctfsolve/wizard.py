@@ -45,7 +45,7 @@ def validate(*, ctfd_url: str, token_env: str, provider: str, session: str, max_
         "rungs": [{"name": "r0", "provider": provider, "model": "", "session": session}],
         "limits": {"max_tokens": max_tokens, "max_turns": max_turns, "max_wall_s": max_wall_s},
         "prices": {},
-        "stall_turns": 6, "compact_after": 6,
+        "stall_turns": 6, "compact_after": 0,
         "prompt_cache": True, "shape_outputs": True, "dedupe_repeats": True,
     }
 

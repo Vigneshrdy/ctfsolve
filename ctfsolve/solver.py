@@ -56,7 +56,7 @@ def compact_view(messages: list[dict], sha_by_id: dict[str, str], keep: int, blo
 
 def solve(*, meta: ChallengeMeta, ladder: Ladder, toolbox: ToolBox, meter: Meter, store: Store,
           provider_for: Callable[[Rung], Provider], flag_format: str,
-          system_extra: str = "", compact_after: int = 6, compact_block: int = 1) -> Outcome:
+          system_extra: str = "", compact_after: int = 0, compact_block: int = 1) -> Outcome:
     system = SYSTEM.format(name=meta.name, category=meta.category, flag_format=flag_format)
     if system_extra:
         system += "\n" + system_extra

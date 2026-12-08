@@ -35,7 +35,7 @@ class Config:
     lab_allowed_hosts: tuple[str, ...]
     default_flag_format: str = DEFAULT_FLAG_FORMAT
     stall_turns: int = 6
-    compact_after: int = 6
+    compact_after: int = 0  # 0 = compaction off (default); set a turn count to enable
     compact_block: int = 1  # 1 = trim boundary moves every turn; >1 = moves in steps (cache-stable)
     # Ablation switches. Each optimization can be turned off to measure its effect.
     prompt_cache: bool = True
@@ -81,7 +81,7 @@ class Config:
             lab_allowed_hosts=tuple(raw.get("lab_allowed_hosts", ["127.0.0.1", "localhost"])),
             default_flag_format=flag_format,
             stall_turns=int(raw.get("stall_turns", 6)),
-            compact_after=int(raw.get("compact_after", 6)),
+            compact_after=int(raw.get("compact_after", 0)),
             compact_block=int(raw.get("compact_block", 1)),
             prompt_cache=bool(raw.get("prompt_cache", True)),
             shape_outputs=bool(raw.get("shape_outputs", True)),
