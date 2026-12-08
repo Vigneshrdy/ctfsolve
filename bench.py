@@ -72,6 +72,16 @@ class PilotBudgetExhausted(Exception):
     """Raised before a trial starts when the pilot-wide token budget is spent. Not recorded as a trial."""
 
 
+def pilot_limit(base_max: int, budget_total: int | None, spent: int) -> int:
+    """Per-trial token cap: the configured cap, or the pilot-wide remainder if that is smaller."""
+    if budget_total is None:
+        return base_max
+    remaining = budget_total - spent
+    if remaining <= 0:
+        raise PilotBudgetExhausted(f"pilot budget {budget_total} spent ({spent}); completed trials kept")
+    return min(base_max, remaining)
+
+
 TRIAL_FIELDS = [
     "config", "challenge", "rep", "difficulty", "category", "status", "detail", "wall_s", "model_calls",
     "tool_calls", "repeated_tool_calls", "input_uncached", "cached_read", "cache_write", "output",
@@ -278,12 +288,7 @@ def main() -> int:
 
     def run_one(config_name: str, cid: str, rep: int) -> dict:
         spent = sum(r.get("totals", {}).get(k, 0) for r in read_rows(out) for k in BILLED)
-        limit = base.limits.max_tokens
-        if args.budget_total is not None:
-            remaining = args.budget_total - spent
-            if remaining <= 0:
-                raise PilotBudgetExhausted(f"pilot budget {args.budget_total} spent ({spent}); completed trials kept")
-            limit = min(limit, remaining)
+        limit = pilot_limit(base.limits.max_tokens, args.budget_total, spent)
         seed.reset_lab()
         seed.main()
         meta = ChallengeMeta.load(LAB / cid / "challenge.json",  # ids are re-read after each seed

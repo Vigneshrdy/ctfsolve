@@ -187,5 +187,43 @@ class CompactionStabilityTest(unittest.TestCase):
         self.assertLessEqual(every_four, 3)
 
 
+class BudgetTerminationTest(unittest.TestCase):
+    """Graceful budget stop, with mocked model responses. No live usage is spent."""
+
+    def test_pilot_limit_is_the_smaller_of_trial_cap_and_remaining_budget(self):
+        import bench
+        self.assertEqual(bench.pilot_limit(150_000, None, 10**9), 150_000)   # no pilot budget set
+        self.assertEqual(bench.pilot_limit(150_000, 150_000, 0), 150_000)
+        self.assertEqual(bench.pilot_limit(150_000, 150_000, 140_000), 10_000)  # remainder wins
+
+    def test_pilot_limit_stops_when_budget_is_spent(self):
+        import bench
+        with self.assertRaises(bench.PilotBudgetExhausted):
+            bench.pilot_limit(150_000, 150_000, 150_000)
+
+    def test_solver_stops_after_the_turn_that_crosses_the_cap(self):
+        from ctfsolve.budget import Limits, Meter
+        from ctfsolve.solver import solve
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            store = Store(root / "state.sqlite")
+            store.upsert_challenge("c1", "t", "misc", "running")
+            verifier = Verifier(store, FakeAdapter({"c1": "CTF{x}"}), FLAG_RE, root / "work")
+            tb = ToolBox(cid="c1", sandbox=ScriptedSandbox(), blobs=Blobs(root / "blobs"), store=store,
+                         verifier=verifier, flag_re=FLAG_RE, candidates_path=root / "work" / "c.jsonl",
+                         skill_path=None)
+            meta = ChallengeMeta(id="c1", name="t", category="misc", description="d", files=(), dir=root)
+            # each mocked turn costs 110 billed tokens; the cap is 100
+            turn = Turn("", (ToolCall("t1", "bash", {"cmd": "ls"}),), Usage(input=60, output=50), "m-mock")
+            provider = ScriptedProvider([turn] * 5)
+            out = solve(meta=meta, ladder=Ladder([Rung("r0", "scripted", "m")]), toolbox=tb,
+                        meter=Meter(Limits(max_tokens=100, max_turns=50), {}), store=store,
+                        provider_for=lambda rung: provider, flag_format="CTF", compact_after=0)
+            self.assertEqual(out.status, "budget")
+            self.assertEqual(out.detail, "max_tokens")
+            self.assertEqual(len(provider.requests), 1)        # no call starts after the cap is crossed
+            self.assertEqual(store.totals("c1")["model_calls"], 1)  # the crossing turn is still recorded
+
+
 if __name__ == "__main__":
     unittest.main()
