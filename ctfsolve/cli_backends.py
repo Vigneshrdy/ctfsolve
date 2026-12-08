@@ -23,6 +23,14 @@ from .models import ProviderError, ToolCall, Turn, Usage
 STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY")
 CALL_TIMEOUT_S = 300
 CODEX_DISABLED_FEATURES = ("shell_tool", "unified_exec", "view_image")
+# The CLI runs with no native tools. Without this, the model reports that its tools are missing (seen in
+# the pilot: a false GIVE_UP on turn 1). It states the actual reply format.
+ACTION_PROTOCOL = (
+    "\n\nYou have no native tools in this session. Your reply is the structured action object only. "
+    "Set `tool` to one of the names allowed by the schema (for example bash, read_output, add_fact, "
+    "submit_flag). `bash` runs a shell command in the challenge sandbox: put the command in `cmd`. "
+    "Use give_up only after you have tried tools."
+)
 
 
 def build_action_schema(tool_names: list[str]) -> dict:
@@ -108,7 +116,7 @@ class ClaudeCLIProvider:
             argv += ["--resume", self._sid]
             prompt = render_messages(messages[self._sent:], skip_assistant=True)
         else:
-            argv += ["--system-prompt", system]
+            argv += ["--system-prompt", system + ACTION_PROTOCOL]
             if self.session == "stateless":
                 argv += ["--no-session-persistence"]
             prompt = "Conversation so far:\n" + render_messages(messages)
