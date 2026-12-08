@@ -58,13 +58,33 @@ def build(cid: str, deploy_dir: Path, flag: str | None) -> str:
     return n["image"]
 
 
+def _check_owned(cid: str, kind: str, name: str) -> None:
+    """Refuse to remove a container or network this module did not label. Absent objects are fine."""
+    fmt = "{{index .Config.Labels \"" + LABEL + "\"}}" if kind == "container" else "{{index .Labels \"" + LABEL + "\"}}"
+    p = _docker("inspect", "--type", kind, name, "--format", fmt, check=False)
+    if p.returncode == 0 and p.stdout.strip() != cid:
+        raise InstanceError(f"refusing to remove {kind} {name}: it lacks the {LABEL}={cid} label")
+
+
+def _check_network(cid: str, net: dict, name: str) -> None:
+    opts = net.get("Options") or {}
+    labelled = (net.get("Labels") or {}).get(LABEL) == cid
+    isolated = (opts.get("com.docker.network.bridge.enable_ip_masquerade") == "false"
+                and opts.get("com.docker.network.bridge.enable_icc") == "false")
+    if not (labelled and isolated):
+        raise InstanceError(f"refusing to reuse network {name}: it is not the isolated network labelled for {cid}")
+
+
 def start(cid: str, container_port: int | None) -> dict:
     n = names(cid)
     if _docker("inspect", n["ctr"], check=False).returncode == 0:
         raise InstanceError("already exists; use restart or reset")
     if _docker("image", "inspect", n["image"], check=False).returncode != 0:
         raise InstanceError("not built; run build first")
-    if _docker("network", "inspect", n["net"], check=False).returncode != 0:
+    p = _docker("network", "inspect", n["net"], "--format", "{{json .}}", check=False)
+    if p.returncode == 0:
+        _check_network(cid, json.loads(p.stdout), n["net"])
+    else:
         _docker("network", "create", "--driver", "bridge",
                 "-o", "com.docker.network.bridge.enable_ip_masquerade=false",
                 "-o", "com.docker.network.bridge.enable_icc=false",
@@ -84,6 +104,7 @@ def start(cid: str, container_port: int | None) -> dict:
 
 def stop(cid: str) -> None:
     n = names(cid)
+    _check_owned(cid, "container", n["ctr"])
     _docker("rm", "-f", n["ctr"], check=False)
 
 
@@ -105,6 +126,8 @@ def reset(cid: str) -> dict:
 
 def teardown(cid: str) -> None:
     n = names(cid)
+    _check_owned(cid, "container", n["ctr"])
+    _check_owned(cid, "network", n["net"])
     _docker("rm", "-f", n["ctr"], check=False)
     _docker("network", "rm", n["net"], check=False)
 
