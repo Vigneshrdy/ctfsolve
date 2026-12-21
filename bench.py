@@ -34,6 +34,7 @@ from ctfsolve.ladder import Rung
 from ctfsolve.meta import ChallengeMeta
 from ctfsolve.outcomes import Outcome, classify
 from ctfsolve.platform_ids import read_map
+from ctfsolve import runmeta
 from ctfsolve.runner import run_challenge
 
 HERE = Path(__file__).resolve().parent
@@ -309,6 +310,7 @@ def main() -> int:
         (out / "plan.json").write_text(json.dumps({
             "configs": names, "challenges": lab_challenges(only), "reps": args.reps,
             "trials": len(plan), "config_file": str(args.config)}, indent=2))
+        runmeta.write_start(out, out.name, len(plan))
     cli = detect()
     (out / "env.json").write_text(json.dumps({"cli": cli, "plan_size": len(plan)}, indent=2))
 
@@ -337,11 +339,14 @@ def main() -> int:
                 "models": models_used(trial / "state.sqlite"),
                 "cli_versions": {k: cli.get(k, {}).get("version") for k in ("claude", "codex")}}
 
+    complete = False
     try:
         execute(plan, run_one, out, done)
+        complete = len(read_rows(out)) == len(plan)
     finally:  # summaries are written even if the run is interrupted; trials.jsonl is already durable
         rows = read_rows(out)
         print(f"wrote {write_summary(out, rows)} and {write_trials_csv(out, rows)}")
+        runmeta.finish(out, complete)
     return 0
 
 

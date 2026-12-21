@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Find stale benchmark work dirs and ctfsolve instance containers/networks. Dry-run unless --apply.
-# Never touches runtime/ctf/ or lab/.
+# Benchmark runs are classified from their run.json by `python3 -m ctfsolve.runmeta classify`; runs without
+# metadata are kept. Never touches runtime/ctf/ or lab/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -z "${DOCKER_HOST+x}" ]; then
@@ -21,27 +22,23 @@ case "$days" in ''|*[!0-9]*) usage ;; esac
 max=$((days * 86400))
 now=$(date +%s)
 
-# Bench: trial work dirs (data/bench/<run>/<trial>/) older than N days. The newest run is always kept, as is any
-# run whose name appears in a *.jsonl summary. Run-level files (trials.jsonl, summary.csv, logs) are never listed.
+# Bench: whole run directories. Only "delete-candidate" runs (completed, not the newest completed, finished more
+# than N days ago) are removed; active, interrupted and unknown runs are always kept.
 bench="$ROOT/data/bench"
-trials=()
-if [ -d "$bench" ]; then
-  newest=$(find "$bench" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)
-  while IFS= read -r run; do
-    name=$(basename "$run")
-    if [ "$run" = "$newest" ]; then
-      echo "keep (newest run): $run"
-      continue
-    fi
-    if grep -rqF --include='*.jsonl' -- "$name" "$bench"; then
-      echo "keep (referenced by a jsonl summary): $run"
-      continue
-    fi
-    while IFS= read -r trial; do
-      trials+=("$trial")
-    done < <(find "$run" -mindepth 1 -maxdepth 1 -type d -mtime +"$days")
-  done < <(find "$bench" -mindepth 1 -maxdepth 1 -type d)
+classify() { (cd "$ROOT" && python3 -m ctfsolve.runmeta classify --root "$bench" --older-than-days "$days" "$@"); }
+if [ "$apply" -eq 0 ]; then
+  bench_json=$(classify)
+else
+  bench_json=$(classify --apply)
 fi
+echo "bench runs older than $days days (decisions from run.json):"
+printf '%s\n' "$bench_json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for r in d["runs"]:
+    print("  %-22s %s (%s)" % (r["decision"], r["name"], r["status"]))
+print("  removed: %d" % len(d["removed"]))
+'
 
 # Instances: containers by ctfsolve.started label, networks by their creation time.
 if ! docker info >/dev/null 2>&1; then
@@ -65,22 +62,17 @@ for n in $(docker network ls --filter label=ctfsolve.instance --format '{{.Name}
   fi
 done
 
-echo "bench trial dirs older than $days days:"
-for t in ${trials[@]+"${trials[@]}"}; do echo "  $t"; done
 echo "instance containers older than $days days:"
 for c in ${ctrs[@]+"${ctrs[@]}"}; do echo "  $c"; done
 echo "instance networks older than $days days:"
 for n in ${nets[@]+"${nets[@]}"}; do echo "  $n"; done
-echo "summary: ${#trials[@]} trial dirs, ${#ctrs[@]} containers, ${#nets[@]} networks"
+echo "summary: ${#ctrs[@]} containers, ${#nets[@]} networks"
 
 if [ "$apply" -eq 0 ]; then
   echo "dry run: nothing removed; rerun with --apply to delete"
   exit 0
 fi
 
-if [ ${#trials[@]} -gt 0 ]; then
-  rm -rf -- "${trials[@]}"
-fi
 if [ ${#ctrs[@]} -gt 0 ]; then
   (cd "$ROOT" && python3 -m ctfsolve instance cleanup --max-age "$max")
 fi
