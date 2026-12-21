@@ -1,4 +1,57 @@
-# ctfsolve — Final report (Phases 7–9)
+# ctfsolve — Final report
+
+## Phase 10 consolidated status (supersedes the open items below)
+
+**Start:** `3656810`. **Release candidate:** `79a42e0` (pushed to `origin/main`). Archive: `runtime/release/ctfsolve-79a42e0.tar.gz` (297 tracked files, built with `git archive`; no credentials, evaluator answers, runtime databases or audit logs).
+
+### Commits (Phase 10)
+`c875aa9` allowlist one synthetic placeholder finding · `1ba2a5a` record benchmark run status and retain newest completed run · `447fbda` show blocked and unavailable challenge states in report · `386a81b` run integration submissions as the validator player account · `01da50c` keep flag files owner-only, redact run records, pin codex resume model · `f7eb1f4` re-freeze benchmark manifest · `938d3d0` document architecture, dependencies and attribution status · `ed093c7` flush ctfd redis cache on restore; allow disposable-copy overrides · `0c3ae2f` add attribution notice · `8168dd4` record phase 10 results · `79a42e0` fix review findings, re-freeze.
+
+### Decisions executed
+- **apletgpt-at-home:** blocked. Config reason lists both unblock options. No modified fixture.
+- **lab-admin submissions:** backup first, then the 23 earliest test submissions removed (6 correct, 17 incorrect). Score 800 → 0, as predicted. The 13 later test submissions were kept, per the directive.
+- **Gitleaks:** synthetic token confirmed not a credential, allowlisted by fingerprint, history not rewritten. Gitleaks run before the push: history exit 0; tree findings only in git-ignored files.
+- **Retention:** explicit `run.json` status. Dry run: 8 existing runs, all kept (no metadata); nothing removed.
+- **Viewer:** blocked and unavailable states, state filter, counts.
+- **prowl-agent hook:** the `prowl-agent` binary is not installed. Not installed here (upstream code, needs your go-ahead). Global skill not modified.
+- **Kali reproducibility:** the mirror snapshot is unreachable from this host, so no immutable pin. A no-cache rebuild reproduced all 111 lock entries today. Not reproducible beyond the mirror's current state.
+
+### Verification (evidence)
+- Offline suite: **234 run, 0 failures, 6 skipped** (the skips: the real-collection test, and live tests when the lab token is absent).
+- Live: platform and integration tests **8 of 8 pass** with the token.
+- Freeze: `python3 -m benchmarks.freeze --check` → manifest matches tree (re-frozen after the last hashed edit).
+- Import idempotency: publish → created 0, existing 56, updated 0, not_published 18, errors 0.
+- Disposable copy (`ctfd-copy`, port 8001): restore reproduced a stale-cache failure, fixed `restore.sh`, then the restored copy matched live: 99/99 challenges with identical name, category and value; 91/91 submissions; 80/80 attachment references. Shutdown with `down.sh` kept volumes; `down -v` removed the copy's volumes; live stayed up.
+- Sonnet independent review: 13 checks. Blockers and majors found: stale freeze (fixed by re-freeze), unredacted trial-error text (fixed), existing wider-mode flag files not tightened (fixed, with test). Remaining PASS items are listed in IMPLEMENTATION.md Phase 10.
+- Original `~/ctf`: not scanned or written by this phase.
+
+### Models and attribution of work
+- Haiku worker subagents: implementation and fixes. Sonnet subagents: independent verification. One Opus-requested architecture and attribution review (the executing model was not separately confirmed). This session ran as Haiku 5.5 as the orchestrator; Opus was not used for orchestration.
+- GPT-6.2 external review: **not performed** (no access here).
+
+### Third-party code
+- Compared every upstream Python file (verialabs/ctf-agent, pentest-copilot, ctfdex, CTFd-Python, auto-ctfd, ctf-dl) against the repo and searched the full history: **no third-party code copied.** Two values reused from ctf-agent (24,000-char output cap; cooldown schedule), credited in `NOTICE.md` and in code comments. Runtime category skills come from `ljagiello/ctf-skills` (MIT per frontmatter).
+- **No LICENSE file.** Choosing one is your decision. See `NOTICE.md`.
+
+### Changed facts since the earlier sections
+- Open item "23 admin submissions" → **done**.
+- Open item "synthetic token in history" → **resolved by allowlist**, history not rewritten.
+- Open item "retention rule" → **implemented and dry-run tested**, pending your use of `--apply` (no candidates exist today).
+- Open item "blocked state in viewer" → **done**.
+- Restore/down on the live lab → still **not run against live**; verified on the disposable copy only.
+
+### Outstanding (needs you)
+1. **`~/ctf` reorganised on 2026-12-20** (`black/ bsides/ gdg/ iitm/`). The old roots no longer exist and a scan would now yield 0 records and wipe the publish mapping. Do not scan until the importer supports the new layout. Published challenges are unaffected.
+2. **LICENSE choice.**
+3. **prowl-agent install** (upstream code), if you want the hook to work.
+4. **apletgpt-at-home** remains blocked; decision on option (a) or (b).
+5. **13 remaining lab-admin test submissions** kept by decision; remove if you want.
+6. **GPT-6.2 external review** not performed.
+7. **Full 43-challenge benchmark** not run; harness validated offline only, no model-solving result exists.
+
+---
+
+## Phases 7–9 report (earlier state)
 
 ## 1. Executive summary
 
