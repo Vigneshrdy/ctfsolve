@@ -1,0 +1,6 @@
+{
+  "ch-6a5a192b7f": {
+    "state": "blocked",
+    "reason": "apletgpt-at-home: deployment needs nsjail cgroup/namespace privileges that the hardened container profile drops. Unblock by (a) weakening the container profile, or (b) replacing the jail launcher (changes the challenge). Neither is applied. Original challenge preserved as blocked; no modified fixture is created."
+  }
+}

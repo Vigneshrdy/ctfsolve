@@ -93,6 +93,28 @@ class ReportTest(unittest.TestCase):
         self.assertIn("outcome not recorded (older run)", self.html)
         self.assertIn("API-equivalent cost, not subscription consumption", self.html)
 
+    def test_duplicate_and_draft_states_render(self):
+        self.assertIn('data-state="duplicate"', self.html)
+        self.assertIn('data-state="draft"', self.html)
+        self.assertIn('<select id="state"', self.html)
+
+    def test_blocked_from_config_overrides_published(self):
+        (self.root / "config").mkdir()
+        (self.root / "config" / "challenge_states.json").write_text(json.dumps(
+            {"ch-pub": {"state": "blocked", "reason": "REASON-FROM-CONFIG"}}))
+        html = build(self.root / "out2", self.root).read_text()
+        self.assertIn('data-state="blocked"', html)
+        self.assertIn("REASON-FROM-CONFIG", html)
+        self.assertNotIn('data-state="published"', html)
+
+    def test_published_with_deleted_public_file_is_unavailable(self):
+        (self.root / "runtime" / "ctf" / "public" / "ch-pub" / "files" / "hello.txt").unlink()
+        html = build(self.root / "out2", self.root).read_text()
+        self.assertIn('data-state="unavailable"', html)
+        self.assertIn("missing public file(s): hello.txt", html)
+        self.assertNotIn('data-state="published"', html)
+        self.assertNotIn("../runtime/ctf/public/ch-pub/files/hello.txt", html)
+
 
 if __name__ == "__main__":
     unittest.main()

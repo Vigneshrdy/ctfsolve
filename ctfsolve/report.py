@@ -23,7 +23,6 @@ HIDDEN = "[unredacted content not displayed]"
 SECRET_KEY = re.compile(r"(?i)key|token|secret|password")
 FLAG_LIKE = re.compile(r"[A-Za-z0-9_]+\{[^{}\s]+\}")
 TOKEN_LIKE = re.compile(r"(?i)(token|secret|passw(?:or)?d|api[_-]?key)\s*[=:]\s*(?!<redacted>)\S+")
-BLOCKED = re.compile(r"(?i)hardened|blocked")
 
 CONTROLS = [
     ("Start an instance", "python3 -m ctfsolve instance start <challenge-id> [--port N]"),
@@ -46,17 +45,33 @@ def _json(path: Path, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def _state(rec: dict) -> str:
+STATES = ("published", "unavailable", "draft", "duplicate", "blocked")
+
+
+def _public_files(rec: dict) -> list[dict]:
+    return [a for a in rec.get("attachments") or [] if a.get("status") == "public"]
+
+
+def _missing(rec: dict, public_dir: Path) -> list[str]:
+    return [a.get("name") or "" for a in _public_files(rec)
+            if not (public_dir / rec["id"] / (a.get("rel") or "")).is_file()]
+
+
+def _state(rec: dict, blocked: dict, public_dir: Path) -> str:
+    if rec.get("id") in blocked:
+        return "blocked"
     if rec.get("status") == "duplicate":
         return "duplicate"
-    if rec.get("dockerfile") and any(BLOCKED.search(r) for r in rec.get("reasons") or []):
-        return "blocked"
     if rec.get("status") == "importable" and rec.get("ctfd_id") is not None:
-        return "published"
+        return "unavailable" if _missing(rec, public_dir) else "published"
     return "draft"
 
 
-def _reasons(rec: dict, state: str) -> list[str]:
+def _reasons(rec: dict, state: str, blocked: dict, public_dir: Path) -> list[str]:
+    if state == "blocked":
+        return [blocked[rec["id"]].get("reason") or "blocked"]
+    if state == "unavailable":
+        return ["missing public file(s): " + ", ".join(_missing(rec, public_dir))]
     if state == "published":
         return []
     if state == "draft" and not rec.get("reasons"):
@@ -64,41 +79,42 @@ def _reasons(rec: dict, state: str) -> list[str]:
     return list(rec.get("reasons") or [])
 
 
-def _browser(records: list[dict], public_prefix: str) -> str:
+def _browser(records: list[dict], public_prefix: str, public_dir: Path, blocked: dict) -> str:
     rows, counts = [], Counter()
     for rec in records:
-        state = _state(rec)
+        state = _state(rec, blocked, public_dir)
         counts[state] += 1
         cat = rec.get("category") or ""
         desc = rec.get("description") or ""
         text = " ".join([rec.get("title") or "", cat, rec.get("source") or "", desc]).lower()
         if state == "published":
-            files = [a for a in rec.get("attachments") or [] if a.get("status") == "public"]
             names = ", ".join(
                 f'<a href="{esc(public_prefix)}/{quote(rec["id"])}/{quote(a["rel"])}">{esc(a["name"])}</a>'
-                for a in files) or "none"
+                for a in _public_files(rec)) or "none"
         else:
             names = ", ".join(esc(a.get("name")) for a in rec.get("attachments") or []) or "none"
         extra = []
         if state == "duplicate":
             extra.append(f"duplicate of {esc(rec.get('duplicate_of'))}")
-        reasons = "".join(f"<li>{esc(r)}</li>" for r in _reasons(rec, state))
+        reasons = "".join(f"<li>{esc(r)}</li>" for r in _reasons(rec, state, blocked, public_dir))
         if reasons:
             extra.append(f"<ul>{reasons}</ul>")
         rows.append(
-            f'<tr data-cat="{esc(cat)}" data-text="{esc(text)}">'
+            f'<tr data-cat="{esc(cat)}" data-state="{state}" data-text="{esc(text)}">'
             f"<td>{esc(rec.get('title'))}<br><small>{esc(rec.get('id'))}</small></td>"
             f"<td>{esc(cat)}</td><td>{esc(rec.get('points'))}</td>"
-            f'<td class="s-{state}">{state}{"".join("<br>" + e for e in extra)}</td>'
+            f'<td><span class="badge s-{state}">{state}</span>{"".join("<br>" + e for e in extra)}</td>'
             f"<td>{esc(rec.get('source'))}</td>"
             f"<td>{names}</td>"
             f"<td><details><summary>show</summary><pre>{esc(desc)}</pre></details></td></tr>")
     cats = sorted({r.get("category") or "" for r in records})
     options = "".join(f'<option value="{esc(c)}">{esc(c) or "(none)"}</option>' for c in cats)
-    summary = " · ".join(f"{k}: {counts[k]}" for k in ("published", "draft", "duplicate", "blocked"))
+    states = "".join(f'<option value="{s}">{s}</option>' for s in STATES)
+    summary = " · ".join(f"{k}: {counts[k]}" for k in STATES)
     return f"""<section id="browser"><h2>1. Challenge browser</h2>
 <p>{esc(summary)} (total {len(records)}). Browse and download here; submit flags on CTFd.</p>
-<p><input id="q" type="search" placeholder="filter by text"> <select id="cat"><option value="">all categories</option>{options}</select></p>
+<p><input id="q" type="search" placeholder="filter by text"> <select id="cat"><option value="">all categories</option>{options}</select>
+<select id="state"><option value="">all states</option>{states}</select></p>
 <table id="records"><thead><tr><th>Title</th><th>Category</th><th>Points</th><th>State</th><th>Source</th><th>Attachments</th><th>Description</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></section>"""
 
@@ -249,13 +265,14 @@ def _controls(root: Path) -> str:
 CSS = """body{font-family:system-ui,sans-serif;margin:24px;color:#111;max-width:1200px}
 table{border-collapse:collapse;width:100%;margin:8px 0}th,td{border:1px solid #ccc;padding:4px 6px;text-align:left;vertical-align:top;font-size:13px}
 th{background:#f2f2f2}pre{white-space:pre-wrap;word-break:break-word;background:#f7f7f7;padding:6px}
-section{margin-bottom:32px}.s-published{color:#0a6b2d}.s-draft{color:#8a5a00}.s-duplicate{color:#555}.s-blocked{color:#a10000}"""
+section{margin-bottom:32px}.badge{border:1px solid currentColor;border-radius:4px;padding:0 4px;font-weight:bold}
+.s-published{color:#0a6b2d}.s-draft{color:#8a5a00}.s-duplicate{color:#555}.s-blocked{color:#a10000}.s-unavailable{color:#b35900}"""
 
-JS = """(function(){var q=document.getElementById('q'),c=document.getElementById('cat');
+JS = """(function(){var q=document.getElementById('q'),c=document.getElementById('cat'),s=document.getElementById('state');
 var rows=document.querySelectorAll('#records tbody tr');
-function f(){var t=q.value.toLowerCase(),k=c.value;
-rows.forEach(function(r){r.hidden=!((!k||r.dataset.cat===k)&&(!t||r.dataset.text.indexOf(t)>=0));});}
-q.addEventListener('input',f);c.addEventListener('change',f);})();"""
+function f(){var t=q.value.toLowerCase(),k=c.value,st=s.value;
+rows.forEach(function(r){r.hidden=!((!k||r.dataset.cat===k)&&(!st||r.dataset.state===st)&&(!t||r.dataset.text.indexOf(t)>=0));});}
+q.addEventListener('input',f);c.addEventListener('change',f);s.addEventListener('change',f);})();"""
 
 
 def build(out_dir: Path, root: Path = Path(".")) -> Path:
@@ -265,11 +282,14 @@ def build(out_dir: Path, root: Path = Path(".")) -> Path:
     ctf = root / "runtime" / "ctf"
     bench = root / "data" / "bench"
     doc = _json(ctf / "manifest.json", {})
-    public_prefix = os.path.relpath(ctf / "public", out_dir).replace(os.sep, "/")
+    public_dir = ctf / "public"
+    public_prefix = os.path.relpath(public_dir, out_dir).replace(os.sep, "/")
+    raw_states = _json(root / "config" / "challenge_states.json", {})
+    blocked = {k: v for k, v in raw_states.items() if isinstance(v, dict) and v.get("state") == "blocked"}
     body = "".join([
         "<h1>CTF lab report</h1>",
         f"<p>Generated from local artifacts. Offline; no external resources.</p>",
-        _browser(doc.get("records") or [], public_prefix) if doc else
+        _browser(doc.get("records") or [], public_prefix, public_dir, blocked) if doc else
         "<section id=\"browser\"><h2>1. Challenge browser</h2><p>manifest.json not found.</p></section>",
         _import(doc),
         _benchmarks(bench),
