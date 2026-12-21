@@ -140,6 +140,7 @@ class ToolBox:
             return
         self.candidates_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.candidates_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)  # owner-only
+        os.fchmod(fd, 0o600)  # also tightens a pre-existing wider mode
         with os.fdopen(fd, "a") as f:
             for c in sorted(seen):
                 f.write(json.dumps({"status": "UNVERIFIED", "candidate": c, "cmd": cmd[:200],

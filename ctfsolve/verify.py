@@ -86,6 +86,7 @@ class Verifier:
         })
         path = self.out_dir / "flags.jsonl"
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)   # plaintext flags: owner-only
+        os.fchmod(fd, 0o600)   # also tightens a pre-existing wider mode
         with os.fdopen(fd, "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             try:

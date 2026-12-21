@@ -37,6 +37,17 @@ class OwnerOnlyFilesTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(json.loads(path.read_text().splitlines()[0])["challenge"], "ch-1")
 
+    def test_existing_wider_mode_flags_file_is_tightened(self):
+        out = self.d / "out"
+        out.mkdir()
+        path = out / "flags.jsonl"
+        path.write_text("")
+        path.chmod(0o644)
+        store = Store(self.d / "s.sqlite")
+        v = Verifier(store, _Adapter(), re.compile(r"CTF\{[^}]+\}"), out)
+        v._record_flag("ch-1", "CTF{x}", "0" * 64, "correct")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_candidates_jsonl_is_created_owner_only(self):
         cand = self.d / "candidates.jsonl"
         tb = ToolBox.__new__(ToolBox)          # only the candidate logger is under test

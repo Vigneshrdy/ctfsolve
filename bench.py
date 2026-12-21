@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 from ctfsolve.adapter import CTFdAdapter
+from ctfsolve.audit import redact
 from ctfsolve.cli_backends import detect
 from ctfsolve.config import Config
 from ctfsolve.ctfd_participant import participant_token
@@ -168,7 +169,7 @@ def execute(plan: list[tuple[str, str, int]], run_one: Callable[[str, str, int],
             print(f"stop: {e}")
             break
         except Exception as e:  # recorded, not fatal: one broken trial must not stop the matrix
-            row.update({"status": "error", "detail": f"{type(e).__name__}: {str(e)[:300]}", "totals": {}})
+            row.update({"status": "error", "detail": redact(f"{type(e).__name__}: {str(e)[:300]}"), "totals": {}})
         row.setdefault("wall_s", round(time.monotonic() - t0, 2))
         row["outcome"] = classify(row).value
         rows.append(row)
