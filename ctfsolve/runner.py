@@ -17,7 +17,7 @@ from .config import Config
 from .ladder import Ladder, Rung
 from .meta import ChallengeMeta
 from .models import AnthropicProvider, Provider, ProviderError
-from .audit import AuditLog
+from .audit import AuditLog, redact
 from .sandbox import DockerSandbox
 from .solver import solve
 from .store import Store
@@ -113,7 +113,7 @@ def run_challenge(meta: ChallengeMeta, cfg: Config, adapter: PlatformAdapter | N
         "challenge": meta.id,
         "category": category,
         "status": outcome.status,
-        "detail": outcome.detail,
+        "detail": redact(outcome.detail),   # model text can carry flag-shaped guesses
         "rung": ladder.rung.name,
         "escalations": ladder.index,
         "wall_s": round(time.monotonic() - t0, 2),

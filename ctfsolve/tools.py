@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import re
@@ -138,7 +139,8 @@ class ToolBox:
         if not seen:
             return
         self.candidates_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.candidates_path, "a") as f:
+        fd = os.open(self.candidates_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)  # owner-only
+        with os.fdopen(fd, "a") as f:
             for c in sorted(seen):
                 f.write(json.dumps({"status": "UNVERIFIED", "candidate": c, "cmd": cmd[:200],
                                     "ts": time.time()}) + "\n")

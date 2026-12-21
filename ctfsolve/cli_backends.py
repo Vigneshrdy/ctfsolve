@@ -181,7 +181,10 @@ class CodexCLIProvider:
         schema_file.write_text(json.dumps(build_action_schema(names)))
         base = [self.binary, "exec"]
         if self.session == "resume" and self._tid:
+            # `exec resume` takes no -s: the sandbox mode is inherited from the first call (read-only).
             argv = base + ["resume", self._tid, "--json", "--skip-git-repo-check"]
+            if self.model:
+                argv += ["-m", self.model]
             prompt = render_messages(messages[self._sent:], skip_assistant=True)
         else:
             argv = base + ["--json", "--skip-git-repo-check", "-s", "read-only"]

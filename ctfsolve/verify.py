@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -84,7 +85,8 @@ class Verifier:
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         path = self.out_dir / "flags.jsonl"
-        with open(path, "a") as f:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)   # plaintext flags: owner-only
+        with os.fdopen(fd, "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             try:
                 f.write(line + "\n")
