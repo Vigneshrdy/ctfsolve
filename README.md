@@ -96,12 +96,18 @@ Run from the repo root. Scripts use `DOCKER_HOST` if it is set, otherwise `unix:
 
 - Set up: `lab/ctfd/setup.sh` (writes `lab/ctfd/.env`, mode 600), then `python3 lab/ctfd/bootstrap.py`.
 - Start: `scripts/up.sh` (waits until http://127.0.0.1:8000/ answers).
-- Import: `python3 -m ctfsolve collection scan --root ~/ctf --out runtime/ctf`, then `export CTFD_TOKEN=$(sed -n 's/^CTFD_TOKEN=//p' lab/ctfd/.env)` and `python3 -m ctfsolve collection publish --out runtime/ctf`.
+- Import (first time only; see Limitations before rescanning `~/ctf`): `python3 -m ctfsolve collection scan --root ~/ctf --out runtime/ctf`, then `export CTFD_TOKEN=$(sed -n 's/^CTFD_TOKEN=//p' lab/ctfd/.env)` and `python3 -m ctfsolve collection publish --out runtime/ctf`.
 - Test: `scripts/test.sh`.
 - Backup: `scripts/backup.sh <dest-dir>` writes a timestamped directory with a DB dump, uploads, manifest and evaluator copies, and `SHA256SUMS`.
-- Restore: `scripts/restore.sh <backup-dir> --yes` verifies checksums, then overwrites the lab database and uploads. Destructive.
-- Clean: `scripts/clean.sh [--older-than-days N] [--apply]` lists stale bench work dirs and instances; dry run by default.
+- Restore: `scripts/restore.sh <backup-dir> --yes` verifies checksums, then overwrites the lab database and uploads. Destructive. It flushes CTFd's Redis cache after the restore; without that the site serves a stale "not set up" redirect.
+- Clean: `scripts/clean.sh [--older-than-days N] [--apply]` lists stale bench work dirs and instances; dry run by default. Benchmark runs are deleted only when their `run.json` says `completed`, they are older than N days, and they are not the newest completed run. Runs without `run.json` (all runs before Phase 10) are kept.
 - Stop: `scripts/down.sh` (keeps volumes).
+- Report: `python3 -m ctfsolve report --out runtime/report`, then open `runtime/report/index.html`. Static and offline. Shows published, draft, duplicate, blocked and unavailable challenges, import status, benchmark results, cost (labelled API-equivalent), audit entries and config. It never reads evaluator answers or `.env`.
+- Blocked challenge: `config/challenge_states.json` marks `apletgpt-at-home` as blocked, with the reason. The original challenge is not deployable under the hardened profile. No modified fixture exists.
+
+Disposable copy (for testing backup, restore, startup and shutdown without touching the live lab): the scripts accept `CTFSOLVE_LAB_DIR` (a directory containing a `docker-compose.yml` and `.env`) and `CTFSOLVE_URL` (for `up.sh`). Use a copy of the compose file with different host ports and a directory name that is not `ctfd`, so its compose project and volumes stay separate. The Phase 10 check used `ctfd-copy` on port 8001 and removed it afterwards.
+
+Docker: the scripts use `DOCKER_HOST` if it is set. If your shell sets it to a socket that does not exist, every script fails. Run `unset DOCKER_HOST` or set `DOCKER_HOST=unix:///var/run/docker.sock`.
 
 ## Architecture
 
@@ -141,7 +147,18 @@ python3 -m unittest discover -s tests -p "test_*.py"
 | `test_providers.py` | Anthropic request shape and retries, CTFd auth headers, host allowlist |
 | `test_cli_backends.py` | Claude and Codex CLI argument construction, parsing, sessions, key stripping (fake executables) |
 | `test_docker.py` | sandbox isolation, end-to-end solve with scripted model |
-| `test_ctfd_integration.py` | real CTFd lab (skipped if the lab is down) |
+| `test_ctfd_integration.py` | real CTFd lab, submissions as the validator player account (skipped if the lab is down) |
+| `test_platform_live.py` | published challenges on the live lab: visibility, attachment hashes, flag acceptance |
+| `test_ctf_import.py` | collection parsing, flag scrub, dedupe, idempotent publish, archive guards |
+| `test_loose_inventory.py` | read-only inventory, no flag text in output, original tree unchanged |
+| `test_instances.py` | instance names, lifecycle, egress block, label ownership guard |
+| `test_benchmark_freeze.py` / `test_benchmark_eval.py` | frozen manifest drift detection; evaluator outcomes offline |
+| `test_benchmark_account.py` / `test_ctfd_participant.py` | player-account store: mode, no admin token, recovery |
+| `test_runmeta.py` | run status and retention rules |
+| `test_report.py` | viewer states, planted flag and token absent, no external references |
+| `test_hardening.py` | flag files owner-only; flag text redacted from run records |
+
+Live tests skip unless `CTFD_TOKEN` is set and the lab is up. `scripts/test.sh` sets the token when the lab answers.
 
 ## Limitations
 
@@ -149,5 +166,10 @@ python3 -m unittest discover -s tests -p "test_*.py"
 - Sandbox image has no pwn, crypto, or forensics tooling yet.
 - The Codex CLI carries about 25k input tokens of fixed overhead per call. This has not been reduced.
 - Reported token counts are not subscription usage or billed cost.
+- Prompts are passed to the Claude and Codex CLIs as command-line arguments. A very long transcript can exceed the Linux argument limit (about 128 KiB) and fail as an environment error. Compaction is off by default, which makes this more likely on long runs. Passing prompts on stdin would fix it. Not done.
+- `codex exec resume` takes no sandbox flag. Resumed calls inherit the read-only mode of the first call. This is documented from the CLI help, not verified by a live test.
+- The `~/ctf` collection was reorganised on 2026-12-20 into `black/`, `bsides/`, `gdg/` and `iitm/`. The old `challenges/`, `no-mac/` and `tu/` roots no longer exist. Do not run `collection scan` against it: a scan now finds no records and would replace the mapping that publish relies on. The published challenges and `runtime/ctf/public` copies are unaffected.
+- Kali package versions are pinned in `sandbox/packages.lock.txt`, but apt installs are unversioned and the mirror is not a frozen snapshot. A rebuild reproduces the lock today. It is not guaranteed later.
+- No `LICENSE` file yet. See `NOTICE.md`.
 
 See `IMPLEMENTATION.md` for measurements, decisions, and open items.

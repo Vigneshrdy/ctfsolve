@@ -747,3 +747,55 @@ Full consolidated report: `FINAL_REPORT.md`. This section records what changed a
 - apletgpt blocked (needs decision: relaxed container profile, or a clearly labelled modified fixture).
 - `clean.sh --apply` retention rule needs confirmation.
 - GPT-6.2 external review: not performed; no access in this environment (Codex has been kept disabled).
+
+## Phase 10: release audit and closure
+
+Start point: `3656810`. Commits for this phase are listed in `FINAL_REPORT.md`.
+
+### Resolved decisions, executed
+1. **apletgpt-at-home** stays blocked. Reason and both unblock options are in `config/challenge_states.json`. No modified fixture was created.
+2. **lab-admin validation submissions.** Backup taken first (`runtime/backups/ctfd-backup-20261208T112814Z`, checksums verified). The 23 earliest test submissions were selected by timestamp and checked to be 6 correct and 17 incorrect before deletion, then deleted by id. Score 800 → 0, exactly the expected drop. Other accounts unchanged. The 13 later test submissions on lab-admin were kept, as the directive said to remove only the 23.
+3. **Synthetic test token, history not rewritten.** Confirmed not a credential: it matches neither the lab admin token nor any stored player token. Allowlisted by fingerprint in `.gitleaksignore` (`039868149e…:tests/test_report.py:generic-api-key:12`). Working-tree and history Gitleaks both run before the push.
+4. **Retention.** `ctfsolve/runmeta.py` writes `run.json` (status active / completed / interrupted, from `bench.py`). Cleanup deletes only completed runs older than N days that are not the newest completed run. Dry run on `data/bench`: 8 runs, all `keep-unknown` (no metadata before this phase), nothing removed.
+5. **Viewer states.** Blocked from the config file; unavailable when a published file is missing on disk; duplicate, draft and published as before. Filter by state.
+6. **prowl-agent hook.** Cause: the binary `prowl-agent` is not installed on this machine. `PATH` is fine. The hook is in `~/.claude/skills/prowl/hooks/hooks.json` (a global skill, not modified). Not installed: it would bring upstream code onto the host, which needs your go-ahead.
+7. **Kali reproducibility.** `snapshot.kali.org` unreachable from this host; no immutable package snapshot could be pinned. A no-cache rebuild reproduced all 111 `packages.lock.txt` entries exactly. Documented as bounded by the mirror date.
+8. **Backup, restore, startup, shutdown on a disposable copy.** Details below.
+9. **Verification.** See Verification below.
+10. **`~/ctf` unchanged by this phase.** No scan, no write. See the layout note below.
+
+### Disposable-copy verification (item 8)
+- Scripts gained `CTFSOLVE_LAB_DIR` and `CTFSOLVE_URL` overrides (defaults unchanged). The copy used a second compose project (`ctfd-copy`) on `127.0.0.1:8001` with its own volumes.
+- **Bug found and fixed:** `restore.sh` restarted CTFd without flushing Redis. CTFd caches config there, and a stack that was up before the restore kept a stale "not set up" state, so the site redirected to `/setup`. Reproduced on a fresh empty copy: before restore `/` → 302; after the old script the same redirect. Fixed: `redis-cli FLUSHALL` before the restart. After the fixed restore: `/` → 200.
+- Copy compared with live (counts and sets, no values): challenges 99/99 with identical name, category and value sets; submissions 91/91; users 1/1 (API count); attachment references 80/80.
+- Shutdown: `scripts/down.sh` on the copy stopped it and kept volumes; then `down -v` removed the copy's three volumes. Live stack still answered 200 throughout. The copy directory (which held a `.env` copy) was removed.
+- Limitation: the restore check was done on a copy created on this host, not on another machine.
+
+### Import and platform checks
+- `collection publish` against live: created 0, existing 56, updated 0, not_published 18, errors 0 (idempotent).
+- Live platform and integration tests: 8 of 8 pass with the token.
+- `collection scan` was NOT re-run, deliberately (see layout note).
+
+### `~/ctf` layout change (important)
+On 2026-12-20 the collection was reorganised into `black/`, `bsides/`, `gdg/` and `iitm/`. The old roots `challenges/`, `no-mac/challenges/` and `tu/challenges/` no longer exist, and none of the 76 recorded source paths resolve. Consequences:
+- A scan now finds 0 records. Running it would overwrite `runtime/ctf/manifest.json` and lose the mapping that publish needs. Do not scan until the import logic is updated for the new layout.
+- The real-collection test now skips with that reason instead of failing.
+- The published challenges and `runtime/ctf/public/` copies are unaffected.
+
+### Hardening fixes
+- `verify.py` (`flags.jsonl`) and `tools.py` (`candidates.jsonl`) are created 0600. Both hold plaintext flags.
+- `runner.py` redacts `outcome.detail` in `run.json`. The detail comes from up to 300 chars of model text (`solver.py:99-100`), which can contain a flag-shaped guess.
+- `cli_backends.py`: `codex exec resume` now gets `-m`. It takes no `-s`; the resumed session keeps the read-only sandbox of its first call. That inheritance is from the CLI help, not a live test.
+
+### Architecture and attribution (item from the directive)
+- Opus-level review (requested model `opus`; the executing model was not separately confirmed) compared every upstream Python file (verialabs/ctf-agent, pentest-copilot, ctfdex, CTFd-Python, auto-ctfd, ctf-dl) against this repo with an exact-line match, and searched the full history. **No third-party code was copied.** Two numeric values were reused from ctf-agent (output cap, cooldown schedule). The category skills are loaded at runtime from a directory whose source is `ljagiello/ctf-skills` (MIT).
+- The repo has no licence. `NOTICE.md` records the attributions and the open items. Choosing a licence is the owner's decision.
+- `ARCHITECTURE.md` documents the original implementation, dependencies, components, model integration, data stores, execution environment, trust boundaries and limitations.
+
+### Known limitations carried into release
+- Benchmark: harness validated offline only. No model-solving result exists. The full 43-challenge run was not performed.
+- Prompts go to the CLIs as argv; long transcripts can hit the 128 KiB limit (documented in README).
+- `apletgpt-at-home` blocked; the viewer shows it as blocked.
+- The 13 remaining lab-admin test submissions are kept by decision.
+- Solver sandbox has no network, so challenges needing a live service cannot be solved by the solver.
+- Kali apt installs unversioned; not reproducible beyond the mirror's current state.
