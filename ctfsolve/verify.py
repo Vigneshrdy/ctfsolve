@@ -19,7 +19,7 @@ from pathlib import Path
 from .store import Store
 
 CORRECT = ("correct", "already_solved")
-COOLDOWNS = (0, 30, 120, 300, 600)  # seconds before the next submit, by wrong-count
+COOLDOWNS = (0, 30, 120, 300, 600)  # seconds before the next submit, by wrong-count. Schedule adapted from verialabs/ctf-agent (MIT); see NOTICE.md
 PLACEHOLDER = re.compile(r"\S+\{(flag|placeholder|example|test|xxx|redacted)\}", re.IGNORECASE)
 
 
