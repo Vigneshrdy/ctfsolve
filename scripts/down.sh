@@ -2,7 +2,7 @@
 # Stop the local lab CTFd stack. Volumes are kept (no -v), so the lab DB and uploads survive.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LAB="$ROOT/lab/ctfd"
+LAB="${CTFSOLVE_LAB_DIR:-$ROOT/lab/ctfd}"   # override only for a disposable copy
 if [ -z "${DOCKER_HOST+x}" ]; then
   export DOCKER_HOST=unix:///var/run/docker.sock
 fi

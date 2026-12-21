@@ -5,7 +5,7 @@
 # Usage: scripts/restore.sh <backup-dir> --yes
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LAB="$ROOT/lab/ctfd"
+LAB="${CTFSOLVE_LAB_DIR:-$ROOT/lab/ctfd}"   # override only for a disposable copy
 if [ -z "${DOCKER_HOST+x}" ]; then
   export DOCKER_HOST=unix:///var/run/docker.sock
 fi
@@ -31,5 +31,8 @@ echo "restoring DB (overwrites the lab database) from $backup/ctfd-db.sql"
 dc exec -T db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb -u root ctfd' < "$backup/ctfd-db.sql"
 echo "restoring uploads from $backup/ctfd-uploads.tar.gz"
 dc exec -T ctfd tar xzf - -C /var/uploads < "$backup/ctfd-uploads.tar.gz"
+# CTFd caches config in Redis. If the stack was up before the restore (for example, it cached "not set up"
+# on an empty database), a restart alone keeps the stale cache and the site redirects to /setup. Flush it.
+dc exec -T cache redis-cli FLUSHALL
 dc restart ctfd
-echo "restored lab from $backup; ctfd restarted to clear its cache"
+echo "restored lab from $backup; cache flushed and ctfd restarted"

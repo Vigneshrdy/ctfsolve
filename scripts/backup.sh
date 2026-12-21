@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LAB="$ROOT/lab/ctfd"
+LAB="${CTFSOLVE_LAB_DIR:-$ROOT/lab/ctfd}"   # override only for a disposable copy
 if [ -z "${DOCKER_HOST+x}" ]; then
   export DOCKER_HOST=unix:///var/run/docker.sock
 fi
