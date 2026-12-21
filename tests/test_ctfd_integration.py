@@ -14,6 +14,7 @@ from urllib import request
 
 from ctfsolve.adapter import CTFdAdapter
 from ctfsolve.config import Config
+from ctfsolve.ctfd_participant import participant_token
 from ctfsolve.meta import ChallengeMeta
 from ctfsolve.models import ScriptedProvider, ToolCall, Turn, Usage
 from ctfsolve.platform_ids import read_map
@@ -24,6 +25,8 @@ LAB = ROOT / "lab"
 BASE = "http://127.0.0.1:8000"
 ENV_FILE = LAB / "ctfd" / ".env"
 RUNTIME = LAB / "runtime" / "platform_ids.json"
+PARTICIPANT_STORE = ROOT / "runtime" / "ctf" / "participant.json"   # validator player account, never the admin
+HOSTS = ("127.0.0.1", "localhost")
 
 
 def lab_token():
@@ -64,13 +67,22 @@ class CTFdIntegrationTest(unittest.TestCase):
             "lab_allowed_hosts": ["127.0.0.1", "localhost"],
         }))
         self.cfg = Config.load(cfg)
-        self.adapter = CTFdAdapter(BASE, lab_token(), ("127.0.0.1", "localhost"))
+        admin_token = lab_token()
+        try:
+            player_token = participant_token(BASE, admin_token, PARTICIPANT_STORE)
+        except Exception as e:  # the message is printed; the tokens never are
+            self.fail(f"could not create or load the validator player store {PARTICIPANT_STORE}: {type(e).__name__}")
+        self.assertTrue(PARTICIPANT_STORE.exists(), f"validator player store was not created at {PARTICIPANT_STORE}")
+        self.assertNotEqual(player_token, admin_token,
+                            "submitting token must be the validator player token, not the lab admin token")
+        self.admin_adapter = CTFdAdapter(BASE, admin_token, HOSTS)    # reads the challenge list only
+        self.adapter = CTFdAdapter(BASE, player_token, HOSTS)         # every flag submission
 
     def tearDown(self):
         self._tmp.cleanup()
 
     def test_platform_lists_the_lab_challenges(self):
-        names = {c["name"] for c in self.adapter.list_challenges()}
+        names = {c["name"] for c in self.admin_adapter.list_challenges()}
         for expected in ("Base64 warmup", "ROT13 shift", "Double encoding"):
             self.assertIn(expected, names)
 
