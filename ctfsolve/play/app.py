@@ -50,7 +50,8 @@ def add_parser(sub) -> None:
     p.add_argument("--max-points", type=int)
     p.add_argument("--stages", type=int, help="use only the first N stages")
     p.add_argument("--web", metavar="IP:PORT", help="phone dashboard on a loopback or tailnet address")
-    p.add_argument("--web-public", action="store_true", help="allow --web on any other address (use a TLS proxy)")
+    p.add_argument("--web-public", metavar="ORIGIN", default="",
+                   help="serve --web only behind a TLS proxy at this address, e.g. https://ctf.example.org")
     w = sub.add_parser("worker", help="lend this machine's Docker and CLI login to an orchestrator on the tailnet")
     w.add_argument("--bind", required=True, metavar="IP:PORT", help="this machine's tailnet address")
     w.add_argument("--concurrency", type=int, default=3)
@@ -80,7 +81,7 @@ def event_folder(url: str) -> Path:
 
 
 def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
-          windows: bool, web: str | None = None, web_public: bool = False) -> Engine:
+          windows: bool, web: str | None = None, web_public: str = "") -> Engine:
     root = (out or event_folder(info.url)).resolve()
     bus = Bus()
     platform = CTFPlatform(info.url, token=info.token, username=info.username, password=info.password, bus=bus,
@@ -124,7 +125,7 @@ def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: 
             await dash.stop()
         await stop()
         if windows:
-            holder["w"].stop()
+            await asyncio.to_thread(holder["w"].stop)
     engine.start, engine.stop = start_all, stop_all
     return engine
 

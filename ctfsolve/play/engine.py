@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -70,7 +71,9 @@ class Host:
 
 
 def folder(cid: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]", "_", cid)[:80]
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", cid)[:80]
+    # "7/a" and "7_a" must not share a directory
+    return name if name == cid else f"{name}-{hashlib.sha256(cid.encode()).hexdigest()[:16]}"
 
 
 def append_private(path: Path, entry: dict) -> None:
@@ -589,6 +592,7 @@ class Engine:
         finally:
             if a and run in a.runs:
                 a.runs.remove(run)
+            self.bus.emit("stage_end", cid, stage=stage_no)
 
     async def _apply(self, cid: str, stage_no: int, run: StageRun, res: StageResult) -> None:
         if res.note:

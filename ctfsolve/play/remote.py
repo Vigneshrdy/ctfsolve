@@ -239,6 +239,7 @@ class _Place:
         self.jobs: set[_Job] = set()
         self.db = _RelayDB(root / "state.sqlite", self.jobs)
         self.box: Box | None = None
+        self.services: list[Service] = []       # what the box was built with
         self.lock = asyncio.Lock()
 
 
@@ -275,6 +276,7 @@ class WorkerNode:
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._loop = asyncio.get_running_loop()
         self._started = time.time()
+        self._nonce_log = self._load_nonces()
         self.tools.start()
         self._http = _Http(self.address, _handler(self))
         self.address = self.address[0], self._http.server_port
@@ -289,9 +291,22 @@ class WorkerNode:
             await asyncio.to_thread(self._http.shutdown)
             self._http.server_close()
             self._http = None
+            self._nonce_log.close()
         for place in self.places.values():
             place.db.close()
         self.places.clear()
+
+    def _load_nonces(self):
+        """Accepted nonces outlive a restart: a sender's clock may be ahead of ours by up to WINDOW."""
+        path = self.state_dir / "nonces"
+        for line in path.read_text().splitlines() if path.exists() else []:
+            if m := re.fullmatch(r"([0-9a-f]{32}) ([0-9]+\.[0-9]+)", line):       # a crash can cut the last line
+                self._nonces[m[1]] = float(m[2])
+        self._nonces = {n: t for n, t in self._nonces.items() if time.time() - t <= 2 * WINDOW}
+        part = path.with_suffix(".part")
+        part.write_text("".join(f"{n} {t:.3f}\n" for n, t in self._nonces.items()))
+        os.replace(part, path)
+        return open(path, "a")
 
     @staticmethod
     async def _cancel(jobs: list[_Job]) -> None:
@@ -308,13 +323,15 @@ class WorkerNode:
                                                             body)):
             return None
         now = time.time()
-        # Nonces are only remembered while the worker runs, so nothing signed before its start is accepted either.
+        # Nothing signed before the start is accepted either, in case the state directory was deleted.
         if abs(now - float(ts)) > WINDOW or float(ts) < self._started:
             return None
         with self._lock:
             self._nonces = {n: t for n, t in self._nonces.items() if now - t <= 2 * WINDOW}
             if nonce in self._nonces:
                 return None
+            self._nonce_log.write(f"{nonce} {now:.3f}\n")
+            self._nonce_log.flush()             # before the request has any effect
             self._nonces[nonce] = now
         return nonce
 
@@ -358,7 +375,7 @@ class WorkerNode:
         raise RemoteError("unknown request")
 
     def _free(self) -> int:
-        return max(0, self.concurrency - sum(bool(p.jobs) for p in self.places.values()))
+        return max(0, self.concurrency - len(self.jobs))
 
     def _root(self, chal: dict) -> Path:
         if not _KEY.fullmatch(chal["key"]):
@@ -424,7 +441,7 @@ class WorkerNode:
             await self._cancel([j for j in place.jobs if j.stage_no == stage_no])
         # Nothing below waits, so two requests cannot both take the last slot.
         place = self.places.get(key)
-        if self._stopping or not (place and place.jobs) and not self._free() or place and len(place.jobs) >= 2:
+        if self._stopping or not self._free() or place and len(place.jobs) >= 2:
             raise RemoteError("no free slot on this worker")
         if self._missing(msg["chal"]):
             raise RemoteError("attachments are missing")
@@ -501,6 +518,9 @@ class WorkerNode:
                     place.box = None
                     await box.stop()
                     raise
+                place.services = services
+            elif place.services != services:
+                raise RemoteError("the running container was approved for other services")
             return chal, place.box
 
     async def _services(self, chal: Chal, msg: dict) -> list[Service]:
@@ -812,7 +832,9 @@ class RemoteRun:
                 async for m in lines:
                     kind = m["type"]
                     if kind in ("result", "error"):
-                        ended = True
+                        ended = self.over = True
+                        if self.submits:        # asked for before the end, so settled before it
+                            await asyncio.wait(self.submits, timeout=CLEANUP_WAIT)
                         if kind == "error":
                             raise RemoteError(f"{self.m.name}: {clean(m['text'])}")
                         return m
@@ -854,13 +876,15 @@ class RemoteRun:
             self._account(str(m["model"]), Usage(*(_count(m[k], 0, 1 << 40) for k in
                                                    ("input", "cache_write", "cache_read", "output"))))
         elif kind == "submit":
-            task = asyncio.create_task(self._submit(m["id"], str(m["flag"])))
+            # Eager: the gate reads the evidence before the next message of the stream can add to it.
+            task = asyncio.Task(self._submit(m["id"], str(m["flag"])), loop=asyncio.get_running_loop(),
+                                eager_start=True)
             self.submits.add(task)
             task.add_done_callback(self.submits.discard)
         elif kind == "session":
             self._owe(self.late)
         elif kind == "log":
-            bus.emit("log", cid, text=clean(m["text"])[:1000])
+            bus.emit("log", cid, stage=self.stage_no, text=clean(m["text"])[:1000])
         elif kind == "action":
             bus.emit("chal", cid, action=clean(m["text"])[:80])
 
@@ -882,7 +906,7 @@ class RemoteRun:
         db.end_run(cid, n, code, _count(m["seen"], n, 1 << 40))
         if stage:
             preview = shape(output, self.cfg.limits.output_chars, f"/work/out/{n}.txt")[:600]
-            self.m.bus.emit("run", cid, cmd=clean(cmd), exit_code=code, chars=len(output), preview=preview)
+            self.m.bus.emit("run", cid, stage=stage, cmd=clean(cmd), exit_code=code, chars=len(output), preview=preview)
 
     def _account(self, model: str, u: Usage) -> None:
         cid, cost, counts = self.chal.id, cost_usd(model, u, self.cfg.prices, self.stage.model), asdict(u)

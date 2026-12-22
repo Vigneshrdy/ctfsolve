@@ -26,6 +26,9 @@ EVIL = "</script><script>document.title='pwned'</script><img src=x onerror=alert
 FLAG = "flag{pl41n_t3xt}"
 SPACED = "ACME{two words here}"
 BARE = "hunter2hunter2"
+PUBLIC = "https://play.example.org"
+
+PUBLIC_ID = web.public_id
 
 
 class Fake:
@@ -71,7 +74,7 @@ class Reply:
 
 
 class BindTest(unittest.TestCase):
-    def make(self, bind, key=KEY, public=False):
+    def make(self, bind, key=KEY, public=""):
         return WebDashboard(None, bind, key=key, public=public)
 
     def test_loopback_and_tailnet_only(self):
@@ -83,20 +86,24 @@ class BindTest(unittest.TestCase):
             with self.subTest(bind):
                 with self.assertRaises(ConfigError):
                     self.make(bind)
-                self.make(bind, public=True)
+                self.make(bind, public=PUBLIC)
 
     def test_malformed(self):
         for bind in ("", "8080", ":8080", "localhost:80", "127.0.0.1", "127.0.0.1:x", "127.0.0.1:70000", "::1"):
             with self.subTest(bind), self.assertRaises(ConfigError):
-                self.make(bind, public=True)
+                self.make(bind, public=PUBLIC)
 
     def test_key_rules(self):
         with self.assertRaises(ConfigError):
             self.make("127.0.0.1:0", key="")
         for bind in ("0.0.0.0:1", "127.0.0.1:0"):
             with self.assertRaises(ConfigError):
-                self.make(bind, key="x" * 23, public=True)
-            self.make(bind, key="x" * 24, public=True)
+                self.make(bind, key="x" * 23, public=PUBLIC)
+            self.make(bind, key="x" * 24, public=PUBLIC)
+        for origin in ("http://play.example.org", "https://", "play.example.org", "https://a.example/x",
+                       "https://u:p@a.example", "https://a.example:x", "https://a.example?q=1"):
+            with self.subTest(origin), self.assertRaises(ConfigError):
+                self.make("127.0.0.1:0", public=origin)
 
     def test_hosts(self):
         ok = self.make("100.64.0.1:8080")._host_ok
@@ -106,15 +113,17 @@ class BindTest(unittest.TestCase):
                      "a.ts.net.evil.com", "evilts.net:8080", "a.ts.net:8080@evil.com"):
             self.assertFalse(ok(host), host)
         self.assertTrue(self.make("[::1]:80")._host_ok("[::1]"))
-        wild = self.make("0.0.0.0:8080", public=True)._host_ok
-        self.assertTrue(wild("203.0.113.9:8080"))
-        self.assertFalse(wild("evil.com:8080"))
+        proxied = self.make("0.0.0.0:8080", public=PUBLIC + "/")._host_ok
+        self.assertTrue(proxied("play.example.org") and proxied("Play.Example.org:443"))
+        for host in ("203.0.113.9:8080", "evil.com", "play.example.org:8080", "0.0.0.0:8080"):
+            self.assertFalse(proxied(host), host)
 
 
 class WebTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         asyncio.get_running_loop().set_debug(False)
         self.enterContext(mock.patch.object(web, "TICK", 0.05))
+        self.enterContext(mock.patch.object(web, "public_id", lambda cid: cid))    # readable requests below
         self.ctl = Fake(Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.sqlite")
         self.addCleanup(self.ctl.db.close)
         for c in (Chal("c1", "Baby web", "web", 100), Chal("c2", EVIL, "pwn", 200),
@@ -340,6 +349,42 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(web.HIDDEN, seen[0].body.decode())
         self.assertNotIn(FLAG, seen[-1].body.decode())
 
+    async def test_no_flag_of_another_challenge_and_no_platform_id(self):
+        db, bus = self.ctl.db, self.ctl.bus
+        with mock.patch.object(web, "public_id", PUBLIC_ID):
+            db.put_chal(Chal(FLAG, "odd id", "web", 1))
+            db.put_submission("c1", BARE, "unproven")
+            db.set("c2", note=f"other said {BARE}", reason=BARE)
+            bus.emit("chal", "c2", action=f"try {BARE}")
+            bus.emit("log", "c2", text=f"maybe {BARE}")
+            self.ctl.answer = f"sent {BARE}"
+            await self.login()
+            seen = [await self.call("GET", f"/api/state?chal={PUBLIC_ID(c)}") for c in ("c2", FLAG)]
+            seen.append(await self.call("POST", "/api/skip", {"chal": PUBLIC_ID(FLAG)}))
+            self.assertEqual([r.code for r in seen], [200] * 3)
+            self.assertEqual(len(seen[0].json()["log"]), 1)
+            for r in seen:
+                self.assertNotIn("pl41n", r.body.decode())
+                self.assertNotIn(BARE, r.body.decode())
+        self.assertEqual(self.ctl.calls, [("skip", FLAG)])
+
+    async def test_public_origin_behind_a_tls_proxy(self):
+        dash = WebDashboard(self.ctl, "127.0.0.1:0", key=KEY, public=PUBLIC)
+        self.assertEqual(await dash.start(), PUBLIC + "/login")
+        self.addAsyncCleanup(dash.stop)
+        with mock.patch.object(self, "web", dash):
+            as_browser = {"Host": "play.example.org", "Origin": PUBLIC}
+            r = await self.call("POST", "/login", {"key": KEY}, **as_browser)
+            self.assertEqual(r.code, 200, r.body)
+            self.assertIn("; Secure", r.headers["set-cookie"])
+            self.cookie = r.headers["set-cookie"].partition(";")[0]
+            self.assertEqual((await self.call("POST", "/api/skip", {"chal": "c1"}, **as_browser)).code, 200)
+            for change, code in (({"Origin": "http://play.example.org"}, 403), ({"Origin": "https://evil.com"}, 403),
+                                 ({"Host": f"127.0.0.1:{dash.port}"}, 421)):
+                self.assertEqual((await self.call("POST", "/api/skip", {"chal": "c1"}, **as_browser | change)).code, code)
+        self.assertEqual(self.ctl.calls, [("skip", "c1")])
+        self.assertNotIn("Secure", (await self.login()).headers["set-cookie"])
+
     async def test_scrub_is_linear(self):
         scrub = web.Scrub(self.ctl.db, self.ctl.db.chal("c3"))
         for text in ("a" * 200_000, "a{" * 100_000, "ACME{" * 40_000, "a{b" * 60_000):
@@ -482,8 +527,27 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         writer.transport.abort()
         with mock.patch.object(web, "ACTION_SECONDS", 0.05):
             self.assertEqual((await self.call("POST", "/api/retry", {"chal": "c2"})).code, 202)
+            for _ in range(web.MAX_ACTIONS - 2):
+                await self.call("POST", "/api/retry", {"chal": "c3"})
+            self.assertEqual((await self.call("POST", "/api/retry", {"chal": "c3"})).code, 503)
         go.set()
-        await self.until(lambda: sorted(finished) == ["c1", "c2"])
+        await self.until(lambda: len(finished) == web.MAX_ACTIONS)
+        self.assertLessEqual({"c1", "c2"}, set(finished))
+
+    async def test_stop_leaves_no_action_running(self):
+        await self.login()
+        ended = []
+
+        async def slow(cid):
+            try:
+                await asyncio.sleep(3600)
+            finally:
+                ended.append(cid)
+        self.ctl.retry = slow
+        with mock.patch.object(web, "ACTION_SECONDS", 0.05), mock.patch.object(web, "STOP_SECONDS", 0.05):
+            self.assertEqual((await self.call("POST", "/api/retry", {"chal": "c1"})).code, 202)
+            await self.web.stop()
+        self.assertEqual((ended, self.web._actions), (["c1"], set()))
 
 
 @unittest.skipUnless(os.environ.get("WEB_SHOTS") and shutil.which("chromium"), "set WEB_SHOTS=<dir>; needs chromium")
@@ -526,8 +590,8 @@ class ShotTest(unittest.IsolatedAsyncioTestCase):
         home = url.removesuffix("login")
         await self.chromium(tmp / "q", phone, f"--screenshot={shots}/login.png", url)
         await self.chromium(profile, phone, f"--screenshot={shots}/list.png", f"{url}#{quote(KEY)}")
-        await self.chromium(profile, phone, f"--screenshot={shots}/detail.png", f"{home}#c3")
-        await self.chromium(profile, "--window-size=1280,800", f"--screenshot={shots}/wide.png", f"{home}#c3")
+        await self.chromium(profile, phone, f"--screenshot={shots}/detail.png", f"{home}#{PUBLIC_ID('c3')}")
+        await self.chromium(profile, "--window-size=1280,800", f"--screenshot={shots}/wide.png", f"{home}#{PUBLIC_ID('c3')}")
         dom = (await self.chromium(profile, "--dump-dom", home)).decode()
         self.assertIn("&lt;script&gt;document.title='pwned'", dom)
         self.assertNotIn("<img", dom)

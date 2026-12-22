@@ -1,6 +1,7 @@
 """Worker and orchestrator in one process, with a recording TCP proxy between them. No Docker or tokens."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import re
@@ -214,7 +215,7 @@ class StageTest(Base):
         (locked / "f").write_text("")
         locked.chmod(0o500)
         await self.machine.drop(self.chal.id)
-        self.assertEqual(list((self.root / "worker").iterdir()), [])
+        self.assertEqual([p.name for p in (self.root / "worker").iterdir()], ["nonces"])
 
     async def test_evidence_lost_with_a_connection_arrives_with_the_next_stage(self):
         """Otherwise a flag typed in the lost command would later look like a finding."""
@@ -242,6 +243,39 @@ class StageTest(Base):
         self.assertEqual((await task).outcome, "solved")
         self.assertEqual([r["cmd"] for r in self.db.runs(self.chal.id)], ["hang", "find"])
         self.assert_stopped()
+
+    async def test_a_racer_with_another_scope_does_not_get_the_container(self):
+        _, task = await self.hanging()
+        res = await self.stage([], SONNET, 2, services=[Service("8.8.8.8", 31337, "x")]).run("go")
+        self.assertEqual((res.outcome, len(self.sessions), len(self.boxes)), ("error", 1, 1))
+        self.assertIn("other services", res.reason)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def replayed(self, *messages):
+        """A stage whose whole stream arrives in one read."""
+        real = RemoteMachine._lines
+
+        async def lines(machine, path, *a, **kw):
+            if path != "/stage":
+                async for m in real(machine, path, *a, **kw):
+                    yield m
+                return
+            for m in messages:
+                yield m
+        with mock.patch.object(RemoteMachine, "_lines", lines):
+            return await self.stage([]).run("go")
+
+    async def test_a_submission_is_judged_and_settled_at_its_place_in_the_stream(self):
+        run = {"type": "run", "n": 1, "stage": 1, "cmd": "find", "exit_code": 0, "seen": 1,
+               "output": base64.b64encode(OUTPUTS["find"]).decode()}
+        ask, end = {"type": "submit", "id": 1, "flag": FLAG}, {"type": "result", "outcome": "failed", "note": "",
+                                                               "reason": "gave up", "resets_at": None}
+        self.assertEqual((await self.replayed(ask, run, end)).outcome, "failed")
+        self.assertEqual(self.platform.sent, [])
+        self.assertEqual([s["status"] for s in self.db.submissions(self.chal.id)], ["unproven"])
+        self.assertEqual((await self.replayed(ask, end)).outcome, "solved")       # the evidence is there by now
+        self.assertEqual(self.platform.sent, [(self.chal.id, FLAG)])
 
     async def test_limited_result(self):
         res = await self.stage([RateLimited(1234.5, "usage limit reached")]).run("go")
@@ -360,6 +394,9 @@ class StopTest(Base):
         self.db.put_chal(other)
         with self.assertRaisesRegex(RemoteError, "no free slot"):
             await self.machine.triage(other, [], pattern=PATTERN)
+        res = await self.stage([], SONNET, 2).run("go")             # a racer is a second session
+        self.assertEqual((res.outcome, len(self.sessions)), ("error", 1))
+        self.assertIn("no free slot", res.reason)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
@@ -382,6 +419,23 @@ class RefusalTest(Base):
         self.node._nonces.clear()
         self.assertEqual(await self.post(), 200)
         self.assertEqual(await self.post(), 401)                            # same nonce again
+
+    async def test_a_replay_is_refused_after_a_restart(self):
+        await self.machine.health()
+        await self.node.stop()
+        node = WorkerNode(f"127.0.0.1:{self.node.address[1]}", KEY, concurrency=2, make_box=None, make_session=None,
+                          parse_services=parse_services, state_dir=self.root / "worker")
+        await node.serve()
+        self.addAsyncCleanup(node.stop)
+        node._started = 0                   # a sender whose clock is ahead gets past the start time check
+        for requests, answer in ((1, b" 401 "), (0, b" 200 ")):
+            if requests:
+                r, w = await asyncio.open_connection("127.0.0.1", node.address[1])
+                w.write(bytes(self.proxy.requests[0]))
+                self.assertIn(answer, await r.readline())
+                w.close()
+            else:
+                self.assertEqual((await self.machine.health())["free"], 2)
 
     async def test_wrong_key(self):
         with self.assertRaisesRegex(RemoteError, "401"):
@@ -422,7 +476,7 @@ class RefusalTest(Base):
                 remote._safe_name(name)
         with self.assertRaises(RemoteError):
             await self.machine._call(f"/file/{'a' * 32}/{'b' * 32}/{b'../../x'.hex()}", file=self.attachment)
-        self.assertEqual(list((self.root / "worker").iterdir()), [])
+        self.assertEqual([p.name for p in (self.root / "worker").iterdir()], ["nonces"])
         link = self.attachment.with_name("link")
         link.symlink_to("/etc/hostname")
         self.chal.files = [link]

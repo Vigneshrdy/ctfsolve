@@ -36,11 +36,25 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(remote.shutil, "which", lambda name: name))
         FakeBox.live = 0
         self.ran, self.events, self.nodes = [], [], {}
+        self.live, self.most = {}, {}           # sessions open per machine, now and at the peak
+
+    def session(self, name, stage, system, url, script):
+        """Counts itself from its creation until it is closed."""
+        self.ran.append((name, stage.model))
+        s, live = FakeSession(stage, system, url, script), self.live.setdefault(name, set())
+        live.add(s)
+        self.most[name] = max(self.most.get(name, 0), len(live))
+        close = s.close
+
+        async def closed():
+            await close()
+            live.discard(s)
+        s.close = closed
+        return s
 
     async def node(self, name, scripts, cap=2):
         def make_session(stage, system, url):
-            self.ran.append((name, stage.model))
-            return FakeSession(stage, system, url, scripts(stage.model))
+            return self.session(name, stage, system, url, scripts(stage.model))
         node = WorkerNode("127.0.0.1:0", KEY, concurrency=cap, make_box=lambda c, work, services: Box(work, OUTPUTS),
                           make_session=make_session, parse_services=parse_services, state_dir=self.root / name)
         await node.serve()
@@ -57,8 +71,7 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
         self.platform.base_url = "http://192.0.2.1"
 
         def make_session(stage, system, url):
-            self.ran.append(("", stage.model))
-            return FakeSession(stage, system, url, scripts(stage.model))
+            return self.session("", stage, system, url, scripts(stage.model))
         e = Engine(self.root / "event", cfg, self.platform, make_gate=Gate,
                    make_box=lambda c, work, services: Box(work, OUTPUTS), make_session=make_session,
                    parse_services=lambda c: ([], []),
@@ -91,18 +104,11 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
     async def test_work_is_spread_within_each_machines_cap(self):
         machines = [await self.node("a", lambda m: [], cap=1), await self.node("b", lambda m: [], cap=2)]
         e = self.engine(self.chals(8), {}, machines, local=1)
-        most, place = {}, e._place
-
-        def watch(cid, name):
-            place(cid, name)
-            for h in e.hosts.values():
-                most[h.name] = max(most.get(h.name, 0), e._busy(h))
-        e._place = watch
         await self.finish(e)
         self.assertEqual({name for name, _ in self.ran}, {"", "a", "b"})
-        self.assertLessEqual(most["a"], 1)
-        self.assertLessEqual(most["b"], 2)
-        self.assertLessEqual(most[""], 1)
+        self.assertEqual((self.most["a"], self.most[""]), (1, 1))
+        self.assertLessEqual(self.most["b"], 2)
+        self.assertFalse(any(self.live.values()))
         self.assertEqual({e.db.state(str(i))["status"] for i in range(8)}, {"parked"})
 
     async def test_limit_on_one_machine_does_not_stop_the_other(self):
@@ -138,7 +144,21 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ran, [("a", HAIKU), ("", HAIKU)])
         self.assertTrue(any("not used" in t for t in self.notices()))
 
-    async def test_machine_without_image_or_cli_is_not_used(self):
+    async def test_machine_without_the_cli_is_not_used(self):
+        m = await self.node("a", lambda model: WIN)
+        with mock.patch.object(remote.shutil, "which", lambda name: None):
+            await self.finish(self.engine(self.chals(1), {}, [m], local=1))
+        self.assertEqual({name for name, _ in self.ran}, {""})
+        self.assertIn("machine a: not used: no claude CLI", " ".join(self.notices()) or "nothing was said")
+
+    async def test_evidence_of_similar_ids_is_kept_apart(self):
+        chals = [Chal(cid, cid, "misc", 100, "Flag format: ctf{...}") for cid in ("7/a", "7_a")]
+        e = self.engine(chals, {}, [await self.node("a", lambda model: [("run", "find")])])
+        await self.finish(e)
+        paths = [r["evidence"] for c in chals for r in e.db.runs(c.id)]
+        self.assertEqual((len(paths) >= 4, len(set(paths))), (True, len(paths)))
+
+    async def test_machine_without_the_image_is_not_used(self):
         m = await self.node("a", lambda model: WIN)
         self.image.return_value = False
         await self.finish(self.engine(self.chals(1), {}, [m], local=1))

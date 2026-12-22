@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -38,8 +39,8 @@ SYNC = 5.0                 # seconds between re-reads of the database when no ev
 QUEUE, BATCH = 2000, 400   # events kept between two updates, events handled in one update
 LOG_LINES, FEED_LINES = 150, 100
 MAX_HEADERS, MAX_BODY, MAX_HINT = 16_384, 8_192, 1000
-MAX_CONNECTIONS, MAX_STREAMS, MAX_SESSIONS = 64, 8, 20
-READ_SECONDS, WRITE_SECONDS, ACTION_SECONDS = 10, 20, 20
+MAX_CONNECTIONS, MAX_STREAMS, MAX_SESSIONS, MAX_ACTIONS = 64, 8, 20, 8
+READ_SECONDS, WRITE_SECONDS, ACTION_SECONDS, STOP_SECONDS = 10, 20, 20, 3
 HEARTBEAT = 15
 SESSION_SECONDS = 7 * 86_400
 FREE_TRIES, MAX_LOCK, FORGET = 3, 300, 900     # wrong keys before waiting starts, longest wait, seconds until forgotten
@@ -62,6 +63,21 @@ class HTTPError(Exception):
         super().__init__(text)
         self.code, self.text = code, text
         self.headers = {k.replace("_", "-"): v for k, v in headers.items()}
+
+
+def parse_origin(text: str) -> str:
+    """The https origin that a TLS proxy serves the dashboard at, as browsers write it."""
+    with contextlib.suppress(ValueError):
+        p = urlsplit(text)
+        if p.scheme == "https" and p.hostname and p.username is None and p.path in ("", "/") \
+                and not p.query and not p.fragment and p.port != 0:
+            return f"https://{p.netloc.lower().removesuffix(':443')}"
+    raise ConfigError("the public web address must look like https://ctf.example.org")
+
+
+def public_id(cid: str) -> str:
+    """The id that leaves this machine: a platform can put anything into its own ids."""
+    return hashlib.sha256(cid.encode()).hexdigest()[:12]
 
 
 def parse_bind(bind: str, public: bool) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]:
@@ -128,8 +144,10 @@ class Scrub:
 # server ----------------------------------------------------------------------------
 
 class WebDashboard:
-    def __init__(self, ctl: Controller, bind: str, *, key: str, public: bool = False):
-        self.ip, self.port = parse_bind(bind, public)
+    def __init__(self, ctl: Controller, bind: str, *, key: str, public: str = ""):
+        """`public`: the https origin of the TLS proxy in front, if the dashboard is reachable from outside."""
+        self.public = parse_origin(public) if public else ""
+        self.ip, self.port = parse_bind(bind, bool(public))
         if not key:
             raise ConfigError("the web dashboard needs a key")
         if public and len(key) < MIN_PUBLIC_KEY:
@@ -139,6 +157,7 @@ class WebDashboard:
         self._seq = 0
         self._head: tuple[int, dict] = (0, {})
         self._rows: dict[str, tuple[int, dict]] = {}
+        self._cids: dict[str, str] = {}                     # public id -> challenge id
         self._live: dict[str, dict] = {}                    # action, turns and model, which only events carry
         self._logs: dict[str, deque[dict]] = {}
         self._feed: deque[dict] = deque(maxlen=FEED_LINES)
@@ -161,7 +180,7 @@ class WebDashboard:
         self.port = self._server.sockets[0].getsockname()[1]
         self._unsubscribe = self.ctl.bus.subscribe(self._queue.append)
         self._timer = asyncio.create_task(self._tick(), name="web")
-        return f"http://{self._authority()}/login"
+        return f"{self.public or 'http://' + self._authority()}/login"
 
     async def stop(self) -> None:
         """Call before the database is closed."""
@@ -172,6 +191,11 @@ class WebDashboard:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self._actions:                       # none may run on while the engine closes
+            _, late = await asyncio.wait(self._actions, timeout=STOP_SECONDS)
+            for t in late:
+                t.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
         self._server = self._timer = None
         self._sessions.clear()
 
@@ -273,19 +297,24 @@ class WebDashboard:
             sums[3] = u["model"]
         solved = 0
         known: set[str] = set()
-        chals = db.chals()
+        chals, rows = db.chals(), {}
+        self._cids = {public_id(c.id): c.id for c in chals}
         for c in chals:
             s, scrub, live = db.state(c.id), Scrub(db, c), self._live.get(c.id, {})
             known.update(scrub.known)
             tokens, cost, turns, model = usage.get(c.id, (0, 0.0, 0, ""))
             solved += s["status"] == Status.SOLVED.value
-            row = {"id": c.id, "name": scrub(c.name, 120), "category": scrub(c.category, 30), "points": c.points,
-                   "status": s["status"], "stage": s["stage"], "model": scrub(live.get("model") or model, 60),
-                   "turns": live.get("turns", turns), "tokens": tokens, "cost": round(cost, 4),
-                   "action": scrub(live.get("action", "")), "reason": scrub(s["reason"]), "note": scrub(s["note"], 4000)}
-            if c.id not in self._rows or self._rows[c.id][1] != row:
-                self._rows[c.id] = self._next(), row
+            rows[c.id] = {
+                "id": public_id(c.id), "name": scrub(c.name, 120), "category": scrub(c.category, 30),
+                "points": c.points, "status": s["status"], "stage": s["stage"],
+                "model": scrub(live.get("model") or model, 60), "turns": live.get("turns", turns), "tokens": tokens,
+                "cost": round(cost, 4), "action": scrub(live.get("action", "")), "reason": scrub(s["reason"]),
+                "note": scrub(s["note"], 4000)}
         self._known = sorted(known, key=len, reverse=True)
+        for cid, row in rows.items():            # a flag of one challenge can appear in the text of another
+            row |= {k: hide(row[k], self._known) for k in ("name", "category", "model", "action", "reason", "note")}
+            if cid not in self._rows or self._rows[cid][1] != row:
+                self._rows[cid] = self._next(), row
         base = getattr(getattr(self.ctl, "platform", None), "base_url", "")     # not part of Controller
         head = {"event": urlsplit(base).hostname or "CTF", "score": self._score.get("score"),
                 "rank": self._score.get("rank"), "solved": solved, "total": len(chals),
@@ -295,19 +324,20 @@ class WebDashboard:
         if head != self._head[1]:
             self._head = self._next(), head
 
-    def _message(self, since: int, cid: str) -> bytes:
+    def _message(self, since: int, pid: str) -> bytes:
         """What changed after `since`; everything for 0. Lines are scrubbed again: a candidate may be known only now."""
         out: dict = {"seq": self._seq}
         if self._head[0] > since:
             out["head"] = self._head[1]
         # the note is long, so only the open challenge carries it
-        out["rows"] = [{k: v for k, v in row.items() if k != "note" or row["id"] == cid}
+        out["rows"] = [{k: v for k, v in row.items() if k != "note" or row["id"] == pid}
                        for n, row in self._rows.values() if n > since]
         out["feed"] = [{**f, "x": hide(f["x"], self._known)} for f in self._feed if f["n"] > since]
-        chal = self.ctl.db.chal(cid) if cid else None
+        chal = self.ctl.db.chal(self._cids[pid]) if pid in self._cids else None
         if chal:
             scrub = Scrub(self.ctl.db, chal)
-            out["log"] = [{**e, "x": scrub(e["x"], 1400)} for e in self._logs.get(cid, ()) if e["n"] > since]
+            out["log"] = [{**e, "x": hide(scrub(e["x"], 1400), self._known)} for e in self._logs.get(chal.id, ())
+                          if e["n"] > since]
         return _json(out)
 
     # HTTP ------------------------------------------------------------------------------
@@ -363,16 +393,13 @@ class WebDashboard:
     def _host_ok(self, host: str) -> bool:
         """Only names that DNS rebinding cannot point here."""
         host = host.lower()
+        if self.public:
+            return f"https://{host.removesuffix(':443')}" == self.public
         if self.port == 80 and not re.search(r":\d+\Z", host):
             host += ":80"                                  # browsers leave out the default port
         if host == self._authority() or _TAILNET_NAME.fullmatch(host):
             return True
-        if self.ip.is_loopback:
-            return host == f"localhost:{self.port}"
-        if self.ip.is_unspecified:                         # any address of this machine, but no other names
-            with contextlib.suppress(ConfigError):
-                return parse_bind(host, True)[1] == self.port
-        return False
+        return self.ip.is_loopback and host == f"localhost:{self.port}"
 
     async def _route(self, method: str, target: str, headers: dict, body: bytes, reader, writer) -> None:
         if not self._host_ok(headers.get("host", "")):
@@ -395,8 +422,8 @@ class WebDashboard:
         if path in reads:
             return await self._get(path, query, headers, reader, writer)
 
-        if headers.get("origin", "").lower() not in [f"{s}://{headers['host'].lower()}" for s in ("http", "https")] \
-                or headers.get("x-ctfsolve") != "1":
+        origins = [self.public] if self.public else [f"{s}://{headers['host'].lower()}" for s in ("http", "https")]
+        if headers.get("origin", "").lower() not in origins or headers.get("x-ctfsolve") != "1":
             raise HTTPError(403, "cross-site request refused")
         try:
             data = json.loads(body)
@@ -492,21 +519,26 @@ class WebDashboard:
         while len(self._sessions) >= MAX_SESSIONS:
             self._sessions.pop(next(iter(self._sessions)))
         self._sessions[session] = time.time() + SESSION_SECONDS
-        return f"{self._cookie}={session}; Path=/; Max-Age={SESSION_SECONDS}; HttpOnly; SameSite=Strict"
+        return f"{self._cookie}={session}; Path=/; Max-Age={SESSION_SECONDS}; HttpOnly; SameSite=Strict" \
+            + "; Secure" * bool(self.public)
 
     # actions --------------------------------------------------------------------------------
 
     async def _act(self, name: str, data: dict) -> tuple[int, str]:
         chal = None
+        if len(self._actions) >= MAX_ACTIONS:
+            raise HTTPError(503, "earlier actions are still running")
         if name == "pause":
             if not isinstance(data.get("on"), bool):
                 raise HTTPError(400, "on must be true or false")
             work = self.ctl.pause(data["on"])
         else:
-            cid, text = data.get("chal"), data.get("text")
-            chal = self.ctl.db.chal(cid) if isinstance(cid, str) else None
-            if chal is None:
+            pid, text = data.get("chal"), data.get("text")
+            self._refresh()
+            cid = self._cids.get(pid) if isinstance(pid, str) else None
+            if cid is None:
                 raise HTTPError(404, "unknown challenge")
+            chal = self.ctl.db.chal(cid)
             if name == "hint":
                 if not isinstance(text, str) or not text.strip() or len(text) > MAX_HINT:
                     raise HTTPError(400, f"a hint needs 1 to {MAX_HINT} characters")
@@ -524,7 +556,8 @@ class WebDashboard:
             kind = type(task.exception()).__name__ if not task.cancelled() else "cancelled"
             log.error("%s failed: %s", name, kind)
             return 500, f"{name} failed ({kind})"
-        return 200, Scrub(self.ctl.db, chal)(task.result() or ("paused" if data.get("on") else "running"))
+        text = Scrub(self.ctl.db, chal)(task.result() or ("paused" if data.get("on") else "running"))
+        return 200, hide(text, self._known)
 
 
 def _json(value: object) -> bytes:

@@ -13,8 +13,9 @@ KINDS = (
     "log",          # {"text"} free log line; also per-challenge model/tool activity
     "download",     # {"done","total","name"}
     "chal",         # {"status","stage","model","backend","action","turns","reason"} any subset; UI updates the row
+    "stage_end",    # {"stage"} a model session of this challenge is over
     "usage",        # {"model","stage","input","cache_write","cache_read","output","cost"} deltas
-    "run",          # {"cmd","exit_code","chars","preview"} one sandbox command
+    "run",          # {"stage","cmd","exit_code","chars","preview"} one sandbox command
     "submit",       # {"status","masked"} outcome of a gate submission (never the plaintext flag)
     "solved",       # {"by","model","points"}
     "score",        # {"name","score","rank"}

@@ -45,7 +45,7 @@ window of the solver, `l` log, `c` settings (saved to `config.toml`), `q` quit.
 `--max-points`, `--stages`. Dollar figures are list prices for comparison; on a subscription nothing is billed per token.
 
 **Phone dashboard.** `--web <tailnet-ip>:7800`. The key is in `runs/<event>/.ctfsolve/web.key`. It shows progress and allows
-hint, retry and skip. It speaks plain HTTP, which a tailnet encrypts; any other address needs `--web-public` and a TLS proxy.
+hint, retry and skip. It speaks plain HTTP, which a tailnet encrypts; to reach it from anywhere else, put a TLS proxy that keeps the `Host` header in front and name its address: `--web-public https://ctf.example.org`.
 
 **More machines.** On each worker: `CTFSOLVE_WORKER_KEY=<same secret, 32+ characters> ctfsolve worker --bind <its tailnet
 ip>:7799 --concurrency 3`. On the machine that runs `play`, set the same variable and add to `config.toml`:

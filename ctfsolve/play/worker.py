@@ -215,8 +215,8 @@ class Tools:
             self._outputs.add(digest)
             self._news = True
         text = shape(res.output, lim.output_chars, f"/work/out/{n}.txt")
-        self.bus.emit("run", self.chal.id, cmd=clean(cmd), exit_code=res.exit_code, chars=len(res.output),
-                      preview=text[:600])
+        self.bus.emit("run", self.chal.id, stage=self.stage_no, cmd=clean(cmd), exit_code=res.exit_code,
+                      chars=len(res.output), preview=text[:600])
         if res.timed_out:
             text += f"\n[killed after {seconds}s]"
         elif res.exit_code:
@@ -358,7 +358,7 @@ class StageRun:
         self.bus.emit("chal", self.chal.id, turns=self.total_turns)
         if t.text.strip():
             self.last_text = t.text
-            self.bus.emit("log", self.chal.id, text=clean(t.text).strip()[:1000])
+            self.bus.emit("log", self.chal.id, stage=self.stage_no, text=clean(t.text).strip()[:1000])
         self.tools.turn_done()
         self._check_caps(u.context)
         stop = self.on_usage(u.total, cost)
