@@ -36,6 +36,7 @@ NO_ANSWER = "no answer to the last try, which may have used an attempt"
 MAX_FLAG = 1000
 MIN_BODY = 6
 PIECE = 4                              # typed fragments at least this long count as typing the flag
+SHOWN_PIECE = 8                        # longer, because a big dump holds every short one
 
 _ANSI = re.compile(rb"\x1b\[[0-9;?]{0,32}[A-Za-z]")
 _GLUE = re.compile(r"[\s'\"\\+,]")     # what a shell or script can put between the pieces of a typed string
@@ -50,15 +51,20 @@ class GateResult:
     text: str      # what the model sees
 
 
-def _typed(target: str, history: str) -> bool:
-    """True if fragments typed in any commands so far cover the whole target."""
-    if len(target) < PIECE:
-        return target in history
-    covered = [False] * len(target)
-    for i in range(len(target) - PIECE + 1):
-        if target[i:i + PIECE] in history:
-            covered[i:i + PIECE] = [True] * PIECE
-    return all(covered)
+class _Pieces:
+    """Which characters of `target` have turned up in fragments of at least `size` characters."""
+
+    def __init__(self, target, size: int = PIECE):
+        self.size = min(size, len(target))
+        self.pieces = {i: target[i:i + self.size] for i in range(len(target) - self.size + 1)}
+        self.missing = set(range(len(target)))
+
+    def add(self, text) -> bool:
+        """True once the whole target is covered."""
+        for i in [i for i, piece in self.pieces.items() if piece in text]:
+            del self.pieces[i]
+            self.missing -= set(range(i, i + self.size))
+        return not self.missing
 
 
 def _base64_core(data: bytes, before: int) -> bytes:
@@ -79,14 +85,18 @@ def _plain13(data: bytes) -> bytes:
     return _GLUE_B.sub(b"", codecs.encode(data.decode("latin-1"), "rot13").encode("latin-1"))
 
 
-def _typed_encoded(cmd: str, text: str, shown: list[bytes]) -> bool:
-    """True if a command holds the text as base64, hex or rot13 that the challenge had not shown before."""
-    raw, target = cmd.encode(), text.encode()
-    forms = [(_plain64, _plain64(_base64_core(target, n))) for n in range(3)]
-    forms += [(_plain_hex, target.hex().encode())]
+def _encodings(text: str) -> list[tuple[Callable[[bytes], bytes], bytes]]:
+    """(how to strip a command or output, what it holds then) if it contains the text as base64, hex or rot13."""
+    target = text.encode()
+    forms = [(_plain64, _plain64(_base64_core(target, n))) for n in range(3)] + [(_plain_hex, target.hex().encode())]
     if any(c.isalpha() for c in text):
-        forms += [(_plain13, _GLUE_B.sub(b"", target))]
-    return any(form in plain(raw) and not any(form in plain(s) for s in shown) for plain, form in forms)
+        forms.append((_plain13, _GLUE_B.sub(b"", target)))
+    return forms
+
+
+def _shown(plain: Callable[[bytes], bytes], form: bytes, shown: list[bytes]) -> bool:
+    pieces = _Pieces(form, SHOWN_PIECE)
+    return any(pieces.add(plain(s)) for s in shown)
 
 
 def has_evidence(runs, flag: str, description: str = "", triaged: bool = False) -> bool:
@@ -101,15 +111,16 @@ def has_evidence(runs, flag: str, description: str = "", triaged: bool = False) 
     body = body_of(flag)
     long_body = len(body) >= MIN_BODY
     needle, body_bytes = flag.encode(), body.encode()
-    typed_as = _GLUE.sub("", body if long_body else flag)
+    literal = body if long_body else flag
+    fragments = _Pieces(_GLUE.sub("", literal))
+    encoded = [(plain, form, _Pieces(form)) for plain, form in _encodings(literal)]
     typed = body_seen = False
-    history, started, shown = "", list(runs), [description.encode()]
+    started, shown = list(runs), [description.encode()]
     for r in sorted((r for r in started if r["seen"] is not None), key=lambda r: (r["seen"], r["n"])):
         while started and started[0]["n"] <= r["seen"]:
             cmd = started.pop(0)["cmd"]
-            history += "\0" + _GLUE.sub("", cmd)
-            typed = typed or _typed_encoded(cmd, body if long_body else flag, shown)
-        typed = typed or _typed(typed_as, history)
+            typed = typed or fragments.add(_GLUE.sub("", cmd)) or any(
+                [pieces.add(plain(cmd.encode())) and not _shown(plain, form, shown) for plain, form, pieces in encoded])
         try:
             out = _ANSI.sub(b"", Path(r["evidence"]).read_bytes())
         except OSError:
@@ -207,14 +218,18 @@ class Gate:
                 return await self._solved(cid, uncertain[-1]["flag"], uncertain[-1]["source"], Submit.ALREADY.value)
             if state is None:
                 return self._unknown(cid, flag)
-        if (uncertain or prior and prior["status"] == ABANDONED) and self.db.chal(cid).max_attempts and not manual:
+        if (uncertain or prior and prior["status"] == ABANDONED) and self.limited(cid) and not manual:
             return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
         return None
+
+    def limited(self, cid: str) -> bool:
+        """The index can be minutes old, so a limit seen at a submission counts as well."""
+        return bool(self.db.get(f"gate:limit:{cid}") or self.db.chal(cid).max_attempts)
 
     async def _send(self, cid: str, flag: str, source: str, manual: bool) -> GateResult:
         """Runs under the queue lock: pauses and rate limits are account-wide, so they hold every challenge."""
         used_key = f"gate:used:{cid}"
-        unknowns = delays = 0
+        unknowns = delays = unread = 0
         reconnected = paused = False
         while True:
             if self.db.state(cid)["status"] == Status.SOLVED.value:
@@ -222,9 +237,23 @@ class Gate:
             chal = self.db.chal(cid)
             # The platform's counter lags behind ours between polls and includes teammates; trust the higher one.
             used = max(self.db.get(used_key, 0), chal.attempts)
-            # Read before every request: the organizers can change the limit. If this fails for a challenge without one,
-            # the request goes out: a platform that hides the details refuses the submission as well.
-            now, limit = await self._attempts(cid)
+            # Read before every request: the organizers can change the limit. Nothing is sent without an answer.
+            answer = await self._attempts(cid)
+            if answer is None and unread < MAX_UNKNOWN:
+                if not reconnected:                 # perhaps the login expired
+                    reconnected = True
+                    await self._reconnect()
+                else:
+                    await self.sleep(10 * 2 ** unread)
+                    unread += 1
+                continue
+            if answer is None and not self.limited(cid):
+                self.db.put_submission(cid, flag, "queued", source)
+                return self._reject(cid, flag, Submit.UNKNOWN.value, "Not sent: the platform does not answer. The flag is "
+                                    "saved; submit the same flag again later.")
+            now, limit = answer or (None, None)
+            if limit is not None:
+                self.db.put(f"gate:limit:{cid}", limit)
             if limit := chal.max_attempts if limit is None else limit:
                 used = max(used, now or 0)
                 left = "unknown number of" if now is None else max(limit - used, 0)
@@ -304,14 +333,15 @@ class Gate:
             log.warning("solved check for %s failed: %s", cid, type(e).__name__)
             return None
 
-    async def _attempts(self, cid: str) -> tuple[int | None, int | None]:
-        """Attempts used and allowed according to the platform right now, None if it does not say. CTFd cannot reserve
-        one, so a teammate who submits between this answer and our request can still make ours the last."""
+    async def _attempts(self, cid: str) -> tuple[int | None, int | None] | None:
+        """Attempts used and allowed according to the platform right now, each None if this platform does not tell;
+        None if the request failed. CTFd cannot reserve one, so a teammate who submits between this answer and our
+        request can still make ours the last."""
         try:
             return await self.platform.attempts(cid)
         except Exception as e:
             log.warning("attempts of %s not available: %s", cid, type(e).__name__)
-            return None, None
+            return None
 
     async def _reconnect(self) -> bool:
         try:

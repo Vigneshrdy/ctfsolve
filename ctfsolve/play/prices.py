@@ -15,6 +15,10 @@ PRICES = {
     "claude-sonnet-5-5": (2.0, 4.0, 0.10, 10.0),
     "claude-opus-5-6": (4.0, 8.0, 0.20, 20.0),
     "claude-opus-5-5": (4.0, 8.0, 0.20, 20.0),
+    # Not configured by default, but the CLI sometimes answers with one of these instead of the model it was given.
+    "claude-sonnet-5": (2.0, 4.0, 0.20, 10.0),
+    "claude-opus-5": (5.0, 10.0, 0.50, 25.0),
+    "claude-fable-5": (10.0, 20.0, 1.0, 50.0),
     # OpenAI charges cache writes by lifetime; this is the shorter one. Prompts above 272k tokens cost more, which is
     # not modelled: Codex reports one total for many requests, and the default context caps stay far below that.
     "gpt-6.3-astra": (8.0, 10.0, 0.40, 40.0),

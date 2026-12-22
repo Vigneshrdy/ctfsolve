@@ -233,7 +233,7 @@ class _TurnBasedSession:
         self.inbox: asyncio.Queue[str] = asyncio.Queue()
         self.sid = ""
         self.text = ""
-        self.sending: Callable[[], None] = lambda: None     # called before each request that costs money
+        self.sending: Callable[[], bool] = lambda: True     # called before each request that costs money; False: no
 
     def command(self) -> tuple[list[str], dict[str, str]]:
         raise NotImplementedError
@@ -250,8 +250,10 @@ class _TurnBasedSession:
     async def events(self) -> AsyncIterator[SessionEvent]:
         while True:
             message = await self.inbox.get()
+            if not self.sending():
+                yield Done(self.text)
+                return
             self.text, answered = "", False
-            self.sending()
             argv, env = self.command()
             await self.cli.spawn(argv, child_env(env), stdin=True)
             self.cli.proc.stdin.write(message.encode())
@@ -279,14 +281,15 @@ _LIMIT = re.compile(r"(usage|rate)[ _-]?limit|too many requests|insufficient_quo
 
 
 def _is_limit(error: dict | str) -> bool:
-    """A status decides; without one, the error code or the wording. Other fields, such as a request id, say nothing."""
+    """An HTTP status decides, wherever it is; without one, the wording. Other fields, such as a request id or an error
+    number of the CLI itself, say nothing."""
     if isinstance(error, str):
         return bool(_LIMIT.search(error))
     data = error["data"] if isinstance(error.get("data"), dict) else {}
-    for part in (error, data):
-        for key in ("statusCode", "status_code", "status", "code"):
-            if str(part.get(key)).isdecimal():
-                return int(part[key]) == 429
+    for key in ("statusCode", "status_code", "status", "code"):
+        for part in (error, data):
+            if re.fullmatch("[45][0-9][0-9]", str(part.get(key))):
+                return str(part[key]) == "429"
     return bool(data) and _is_limit(data) or any(_is_limit(str(error.get(key) or "")) for key in ("code", "type", "message"))
 
 

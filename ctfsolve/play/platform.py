@@ -182,12 +182,13 @@ class CTFPlatform:
         return await self.poll()
 
     # ponytail: files of new challenges download inside poll(), so a huge one delays that poll; use a task if it hurts
-    async def poll(self) -> list[Chal]:
+    async def poll(self, fresh=()) -> list[Chal]:
         self._connected()
         listing = {cid: e for cid, e in (await self._list()).items() if cid in self._index or self._wanted(e)}
         now = time.monotonic()
         stale = [cid for cid, e in listing.items()
-                 if not (old := self._index.get(cid)) or old.key != _key(e) or now - old.fetched > self.detail_refresh]
+                 if not (old := self._index.get(cid)) or old.key != _key(e) or now - old.fetched > self.detail_refresh
+                 or cid in fresh]
         for cid, result in zip(stale, await _gather(self._detail(cid, listing[cid]) for cid in stale)):
             if isinstance(result, AuthError):
                 raise result

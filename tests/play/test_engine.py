@@ -581,6 +581,65 @@ class ResumeTest(Base):
         self.assertEqual(json.loads((self.root / "flags.json").read_text())[0]["model"], HAIKU)
 
 
+    async def test_retry_goes_on_without_the_answers_lost_so_far_only(self):
+        p = FakePlatform([chal("1", max_attempts=5)], {})
+        e = self.engine(p, {HAIKU: [RateLimited(None, "limit")]})
+        e.db.put_chal(p.chals["1"])
+        e.db.set("1", status="needs_you", stage=1)
+        e.db.put_submission("1", FLAG, "unknown", "claude:" + HAIKU)
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await self.until(lambda: e._listed)
+        await e.retry("1")
+        self.assertEqual(e.db.submission("1", FLAG)["status"], "abandoned")
+        await self.until(lambda: self.status(e, "1") == "waiting" and not e.active)
+        later = FLAG[:-1] + "x}"
+        e.db.put_submission("1", later, "unknown", "claude:" + HAIKU)
+        e.hosts[""].slots, e.hosts[""].limited_until = 1, 0
+        await e._work_inner("1")
+        self.assertEqual((self.status(e, "1"), e.db.submission("1", later)["status"]), ("needs_you", "unknown"))
+        self.assertEqual(p.sent, [])
+
+    async def test_a_linked_handout_that_was_not_attached_costs_no_tokens(self):
+        texts = {"1": "Get the [handout](/hvm/handout/x)", "2": '<a href="/files/a1/chal.zip">here</a>',
+                 "3": "Read the [rules](/rules)"}
+        e = self.engine(FakePlatform([chal(k, description=v) for k, v in texts.items()], {"3": FLAG}), {HAIKU: WIN})
+        await self.finish(e)
+        self.assertEqual([self.status(e, k) for k in texts], ["needs_you", "needs_you", "solved"])
+        self.assertIn("/files/a1/chal.zip", e.db.state("2")["reason"])
+        self.assertEqual({u["chal_id"] for u in e.db.usage()}, {"3"})
+
+    async def test_withdrawn_challenges_are_neither_resumed_nor_retried(self):
+        p = FakePlatform([], {"1": FLAG})
+        e = self.engine(p, {HAIKU: WIN})
+        for cid, status in (("1", "solving"), ("2", "parked")):
+            e.db.put_chal(chal(cid))
+            e.db.set(cid, status=status, stage=1)
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await self.until(lambda: e._listed is not None)
+        for cid in "12":
+            self.assertIn("no longer lists", await e.retry(cid))
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.status(e, "1"), self.status(e, "2")), ("skipped", "parked"))
+        self.assertEqual((self.sessions, FakeBox.live), ([], 0))
+
+    async def test_poll_asks_for_the_details_of_kept_containers(self):
+        p, asked = FakePlatform([chal("1"), chal("2")], {}), []
+        cfg = self.config()
+        cfg.limits.poll_seconds = 0.05
+        cfg.filters.only = ["1"]
+        real = p.poll
+        p.poll = lambda fresh=(): asked.append(list(fresh)) or real()
+        with mock.patch.object(engine_mod, "LIMIT_WAIT", (3600,)):
+            e = self.engine(p, {HAIKU: [RateLimited(None, "limit")]}, cfg)
+            await e.start()
+            self.addAsyncCleanup(e.stop)
+            await self.until(lambda: self.status(e, "1") == "waiting" and not e.active)
+            asked.clear()
+            await self.until(lambda: asked)
+        self.assertEqual(asked[-1], ["1"])
+
     async def test_lost_answer_is_not_resent_when_attempts_are_limited(self):
         for limit, sent in ((5, []), (0, [("1", FLAG)])):
             with self.subTest(limit=limit):
@@ -976,6 +1035,22 @@ class HostFilesTest(unittest.TestCase):
         with mock.patch.object(box, "MIN_FREE", 1 << 62), self.assertRaisesRegex(OSError, "almost full"):
             worker.stage_files(chal("1", files=[src]), self.dir / "w")
         self.assertEqual(list((self.dir / "w").iterdir()), [])
+
+        order, real = [], worker._stage_files
+
+        def slow(c, work):                  # its session was cancelled; the thread goes on
+            order.append("start")
+            time.sleep(0.05)
+            real(c, work)
+            order.append("end")
+        with mock.patch.object(worker, "_stage_files", slow):
+            threads = [threading.Thread(target=worker.stage_files, args=(chal("1", files=[src]), self.dir / "twice"))
+                       for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual((order, len(list((self.dir / "twice").iterdir()))), (["start", "end"] * 3, 1))
 
         room, files = 3 << 20, []           # above the reserve, for eight writers with a MiB and a bit each
         for i in range(8):

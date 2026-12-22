@@ -86,7 +86,7 @@ class Platform(Protocol):
 
     async def connect(self) -> None: ...
     async def download(self, dest: Path) -> list[Chal]: ...      # download everything, return the full index
-    async def poll(self) -> list[Chal]: ...                      # fresh index (metadata, solved state, solves)
+    async def poll(self, fresh=()) -> list[Chal]: ...            # fresh index; details too for the ids in `fresh`
     async def submit(self, chal_id: str, flag: str) -> SubmitResult: ...   # ONLY gate.py calls this
     async def is_solved(self, chal_id: str) -> bool: ...
     async def attempts(self, chal_id: str) -> tuple[int | None, int | None]: ...   # used by the account or team, allowed

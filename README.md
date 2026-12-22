@@ -58,7 +58,7 @@ concurrency = 5
 ```
 
 Every machine uses its own CLI login. If a login reaches its usage limit, only that machine slows down and waits; accounts are
-never switched. Flags are always submitted by the machine that runs `play`.
+never switched. Flags are always submitted by the machine that runs `play`. Use only machines you control: a worker reports its own command output, and that is what the submission check reads.
 
 ## Requirements
 

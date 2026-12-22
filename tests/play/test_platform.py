@@ -452,6 +452,15 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(([f.name for f in chal.files], chal.missing_files), (["small"], ["big"]))
         self.assertEqual([f.name for f in (chal.dir / "files").iterdir()], ["small"])
 
+    async def test_poll_reads_the_details_it_is_asked_for(self):
+        """The list does not say that a service moved, and details are otherwise minutes old."""
+        cids = [self.ctfd.add_challenge(n, connection_info="nc a.example 1") for n in "AB"]
+        p = await self.platform()
+        await p.download(self.dest)
+        for cid in cids:
+            self.ctfd.challenges[cid]["connection_info"] = ""
+        self.assertEqual([c.connection_info for c in await p.poll(fresh=[str(cids[0])])], ["", "nc a.example 1"])
+
     async def test_attempts_are_read_fresh(self):
         cid = self.ctfd.add_challenge("A", max_attempts=3)
         p = await self.platform()

@@ -54,6 +54,7 @@ _disk = Lock()
 def write_reserved(out, data: bytes) -> None:
     """Write to an open file unless that would use the disk reserve. One writer at a time, in every thread, so that
     two of them cannot count on the same free space."""
+    # ponytail: not shared between processes; each other run can overshoot the 5 GiB reserve by one chunk of 1 MiB.
     with _disk:
         if shutil.disk_usage(out.fileno()).free - len(data) < MIN_FREE:
             raise OSError(errno.ENOSPC, "the disk is almost full")
@@ -203,6 +204,9 @@ def parse_services(chal: Chal, *, platform_url: str, also: str = "",
         # An address cannot be a DNS name, and /etc/hosts would win over an alias called localhost.
         literal = host == "localhost" or _literal(host) is not None
         alias = "svc-" + re.sub(r"[^a-z0-9]+", "-", host).strip("-") if literal else host
+        if any(s.alias == alias and s.ip != ip for s in allowed):       # one forwarder serves all ports of a name
+            rejected.append(f"{host}:{port}: its name is taken by another address")
+            continue
         allowed.append(PinnedService(raw.strip("[]"), port, alias, ip))
     return allowed, list(dict.fromkeys(rejected))
 

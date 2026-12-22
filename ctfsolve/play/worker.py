@@ -14,9 +14,11 @@ import os
 import secrets
 import stat
 import time
+from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Callable
 
 from . import prompts
@@ -91,9 +93,17 @@ def open_plain(path: Path) -> int:
     return found
 
 
+_staging: dict[Path, Lock] = defaultdict(Lock)
+
+
 def stage_files(chal: Chal, work: Path) -> None:
     """Copy attachments to /work: all of them at first, later only new ones. What the solver changed stays. A file
     appears under its name only when it is complete."""
+    with _staging[work]:        # a cancelled session does not stop its copying thread
+        _stage_files(chal, work)
+
+
+def _stage_files(chal: Chal, work: Path) -> None:
     for src in chal.files:
         os.close(open_plain(src))
     listing = work.with_name(work.name + ".files")      # next to /work, where the container cannot write
@@ -305,10 +315,13 @@ class StageRun:
             await session.close()
             self.db.settle(self.ref)
 
-    def _owe(self, on: bool) -> None:
-        """Keep the global budget honest, even after a crash: until told, assume the rest of the stage gets spent."""
+    def _owe(self, on: bool) -> bool:
+        """Keep the global budget honest, even after a crash: until told, assume the rest of the stage gets spent.
+        False if nothing is left to reserve, so that no request may start."""
+        left = max(0.0, self.stage.budget_usd - self.cost)
         self.unreported = on
-        self.db.reserve(self.ref, max(0.0, self.stage.budget_usd - self.cost) if on else 0)
+        self.db.reserve(self.ref, left if on else 0)
+        return left > 0
 
     async def _talk(self, first_message: str) -> StageResult:
         if late := getattr(self.session, "late_usage", False):

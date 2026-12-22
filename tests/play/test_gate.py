@@ -185,6 +185,44 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_blocked("no_evidence", "body{color:red}")
         self.assertEqual((await self.submit("someCTF{abc_def}")).status, "wrong")
 
+    async def test_an_encoded_guess_typed_in_pieces_is_not_evidence(self):
+        """Unless the challenge had shown the encoded text, in one piece or in several."""
+        for n, (name, coded) in enumerate((("base64", base64.b64encode(FLAG.encode()).decode()), ("hex", FLAG.encode().hex()),
+                                           ("rot13", codecs.encode(FLAG, "rot13")))):
+            half = len(coded) // 2
+            for shown in (False, True):
+                with self.subTest(name, shown=shown):
+                    cid = f"{n}{shown}"
+                    self.db.put_chal(Chal(cid, cid))
+                    if shown:
+                        self.run_cmd("cat part1", coded[:half + 8], cid=cid)
+                        self.run_cmd("cat part2", coded[half - 8:], cid=cid)
+                    self.run_cmd(f"printf '%s' '{coded[:half]}' > a", "", cid=cid)
+                    self.run_cmd(f"printf '%s' '{coded[half:]}' >> a", "", cid=cid)
+                    self.run_cmd("decode a", FLAG, cid=cid)
+                    self.assertEqual(has_evidence(self.db.runs(cid), FLAG), shown)
+
+    async def test_nothing_is_sent_while_the_attempts_cannot_be_read(self):
+        self.run_cmd("x", FLAG)
+        self.platform.used = OSError()
+        for manual in (False, True):
+            self.assertEqual((await self.submit(manual=manual)).status, "unknown")
+        self.assertEqual((self.platform.sent, self.db.submission("1", FLAG)["status"]), ([], "queued"))
+        self.assertEqual(self.platform.connects, 2, "the login may have expired")
+        self.platform.used, self.platform.max = 4, 5            # one left, as it turns out
+        self.assertEqual((await self.submit()).status, "needs_you")
+        self.platform.used = 0
+        self.assertEqual((await self.submit()).status, "wrong")
+
+    async def test_a_limit_seen_at_the_submission_holds_the_other_candidates(self):
+        other = "lactf{another_find}"
+        self.run_cmd("x", f"{FLAG} {other}")
+        self.platform.max = 5                                   # the last listing knew of no limit
+        self.platform.answers = [Submit.UNKNOWN, Submit.CORRECT]
+        for flag in (FLAG, other):
+            self.assertEqual((await self.submit(flag)).status, "needs_you")
+        self.assertEqual(self.platform.sent, [("1", FLAG)])
+
     async def test_a_crib_is_not_the_whole_flag(self):
         self.run_cmd("python3 xor.py --crib 'lactf{' --guess text", FLAG)
         self.assertEqual((await self.submit()).status, "wrong")

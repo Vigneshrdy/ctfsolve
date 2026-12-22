@@ -34,7 +34,7 @@ Rules that hold everywhere:
   What a stage has spent survives a restart.
 - **Budget.** Costs are computed from reported tokens and list prices (`prices.py`). A session that ended without reporting is
   counted with the rest of its stage budget and shown separately.
-- **Workers** run a stage with their own login and Docker, decide again which services are allowed, and send every command back.
+- **Workers** run a stage with their own login and Docker, decide again which services are allowed, and send every command back. The orchestrator submits flags and only the platform confirms a solve, but it judges the output that a worker reports: whoever holds the worker key is trusted that far, and a dishonest worker could spend attempts, never the last one.
   They ask the orchestrator to submit and cannot make it accept a solve.
 
 ## 1. Purpose and scope

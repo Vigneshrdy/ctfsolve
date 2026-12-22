@@ -27,7 +27,7 @@ class FakePlatform:
             c.dir.mkdir(parents=True, exist_ok=True)
         return list(self.chals.values())
 
-    async def poll(self):
+    async def poll(self, fresh=()):
         return list(self.chals.values())
 
     async def submit(self, cid, flag):

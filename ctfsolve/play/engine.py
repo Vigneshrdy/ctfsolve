@@ -21,7 +21,7 @@ from .bus import Bus
 from .config import PlayConfig, Stage, save
 from .control import ConnectError
 from .db import DB
-from .gate import ABANDONED
+from .gate import ABANDONED, UNCERTAIN
 from .mcp import ToolServer
 from .shape import clean
 from .triage import triage
@@ -41,6 +41,8 @@ OPEN = (Status.NEW.value, Status.QUEUED.value, Status.TRIAGE.value, Status.SOLVI
 
 _INSTANCE_TYPES = re.compile(r"docker|container|instance|k8s|kube|whale|owl|multiservice|chall-manager", re.I)
 _INSTANCE_TEXT = re.compile(r"\b(start|launch|spawn|deploy|request)\b.{0,30}\binstance\b|\binstancer\b", re.I)
+# A link to a file on the platform itself. If nothing was attached, no solver can get it.
+_FILE_LINK = re.compile(r"""(?:\]\(|href=["'])(/[^\s)"']*(?:handout|download|attachment|/files/|\.\w{1,5}(?=[)"']))[^\s)"']*)""", re.I)
 _BROWSER_TEXT = re.compile(r"\b(admin|xss|headless) ?bot\b|\breport\b.{0,40}\bto (the )?admin\b", re.I)
 
 
@@ -127,6 +129,7 @@ class Engine:
         self.boxes: dict[str, Box] = {}         # insertion order = least recently used first
         self._scope: dict[str, list[Service]] = {}      # what each box may reach
         self._revoked: set[str] = set()                 # idle boxes whose scope is out of date
+        self._listed: set[str] | None = None            # challenges in the latest listing
         self.failed = ""                        # why the whole run stopped, if it did
         self.ready = asyncio.Event()
         self.ready.set()
@@ -189,7 +192,9 @@ class Engine:
 
     async def _main(self) -> None:
         try:
-            self._intake(await self.platform.download(self.root))
+            chals = await self.platform.download(self.root)
+            self._intake(chals)
+            await self._recheck({c.id for c in chals})
             await self._score()
             await self._check_machines()
             self._loops.append(asyncio.create_task(self._poll_loop(), name="poll"))
@@ -261,22 +266,27 @@ class Engine:
 
     async def _recheck(self, listed: set[str]) -> None:
         """A container lives on between stages, so what it may reach must follow every successful listing."""
+        self._listed = listed
         for c in self.db.chals():
             if c.id not in listed and self.db.state(c.id)["status"] in OPEN:
                 self._set(c.id, status=Status.SKIPPED, reason=GONE)
                 self._halt(c.id)
-        for cid in [k for k in self.boxes if k not in self.active]:
+        for cid in [k for k in self._kept() if k not in self.active]:
             services, _ = await asyncio.to_thread(self.parse_services, self.db.chal(cid))
             if cid not in listed or services != self._scope.get(cid):
                 self._revoked.add(cid)              # the scheduler removes it, so that no stage is starting in it
         self.wake.set()
+
+    def _kept(self) -> list[str]:
+        """Challenges with a container that this process started, here or on a worker."""
+        return [*self.boxes, *(k for k in self.placed if self._host(k).remote and k in self._scope)]
 
     async def _poll_loop(self) -> None:
         delay = base = self.cfg.limits.poll_seconds
         while True:
             await asyncio.sleep(delay)
             try:
-                chals = await self.platform.poll()
+                chals = await self.platform.poll(fresh=self._kept())
                 for cid in self._intake(chals):
                     await self._rescope(cid)
                 await self._recheck({c.id for c in chals})
@@ -384,12 +394,12 @@ class Engine:
     async def _trim(self) -> None:
         """Remove containers of finished challenges, then the oldest idle ones above the limit."""
         idle = [k for k in self.boxes if k not in self.active]
-        closed = [k for k in idle if self.db.state(k)["status"] not in OPEN or k in self._revoked]
-        self._revoked.clear()
+        revoked, self._revoked = self._revoked, set()
+        closed = [k for k in idle if self.db.state(k)["status"] not in OPEN or k in revoked]
         kept = [k for k in idle if k not in closed]
         gone = closed + kept[:max(0, len(kept) - IDLE_BOXES)]
         gone += [k for k in self.placed if self._host(k).remote and k not in self.active
-                 and self.db.state(k)["status"] not in OPEN]
+                 and (self.db.state(k)["status"] not in OPEN or k in revoked)]
         await asyncio.gather(*(self._drop_box(k) for k in gone), return_exceptions=True)
 
     def _next(self) -> tuple[str, Host] | None:
@@ -511,6 +521,8 @@ class Engine:
         text = f"{c.description} {c.connection_info}"
         if c.missing_files:
             return "could not download: " + ", ".join(c.missing_files)[:200]
+        if not c.files and not services and (m := _FILE_LINK.search(c.description)):
+            return f"the platform attached no file, but the description links to {clean(m[1])[:100]}; press r to try without it"
         if not services and (_INSTANCE_TYPES.search(c.type) or _INSTANCE_TEXT.search(text)):
             return "start this challenge's instance on the platform, then press r"
         if prompts.kind(c.category) == "web" and _BROWSER_TEXT.search(text):
@@ -543,6 +555,8 @@ class Engine:
             services, rejected = await asyncio.to_thread(self.parse_services, chal)
         if a := self.active.get(cid):
             a.services = services
+        if self._host(cid).remote:
+            self._scope[cid] = services
         why = self._needs_you(chal, services, rejected)
         if why and not self.db.get(f"force:{cid}"):
             return self._set(cid, status=Status.NEEDS_YOU, reason=why)
@@ -564,13 +578,9 @@ class Engine:
                     return self._record_solve(cid)
                 if g.status == "needs_you":
                     return self._set(cid, status=Status.NEEDS_YOU, reason=g.text)
-        force = self.db.get(f"force:{cid}")
         for row in self.db.submissions(cid):    # found earlier but never answered: settle it before spending tokens
             if row["status"] in ("pending", "unknown", "queued"):
-                if row["status"] != "queued" and chal.max_attempts:     # it may have used an attempt already
-                    if force:                       # go on without it: it no longer holds the other candidates
-                        self.db.put_submission(cid, row["flag"], ABANDONED)
-                        continue
+                if row["status"] != "queued" and self.gate.limited(cid):    # it may have used an attempt already
                     if not await self.gate.is_solved(cid):
                         return self._set(cid, status=Status.NEEDS_YOU, reason=f"no answer for {flags.mask(row['flag'])} and "
                                          "attempts are limited; send it with f, or press r to go on without it")
@@ -748,8 +758,13 @@ class Engine:
         st = self.db.state(cid)
         if cid in self.active or st["status"] == Status.SOLVED.value:
             return "already running" if cid in self.active else "already solved"
+        if self._listed is not None and cid not in self._listed:
+            return "the platform no longer lists this challenge"
         self._errors.pop(cid, None)
         self.db.put(f"force:{cid}", True)
+        for row in self.db.submissions(cid):    # go on without these: they no longer hold the other candidates
+            if row["status"] in UNCERTAIN and self.gate.limited(cid):
+                self.db.put_submission(cid, row["flag"], ABANDONED)
         self._refill(cid)
         parked = st["status"] in (Status.PARKED.value, Status.REFUSED.value)
         stage = min(st["stage"], 1) if parked else st["stage"]

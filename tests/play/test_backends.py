@@ -172,6 +172,8 @@ class CodexTest(SessionBase):
         self.assertTrue(backends._is_limit({"status": 429, "data": {}}))
         self.assertTrue(backends._is_limit({"status": 429, "data": {"message": "x"}}))
         self.assertFalse(backends._is_limit({"status": 500, "data": {"message": "rate limit"}}))
+        self.assertTrue(backends._is_limit({"code": 1, "data": {"statusCode": 429}}))
+        self.assertFalse(backends._is_limit({"code": 429, "data": {"statusCode": 500}}))
         self.assertTrue(backends._is_limit({"message": "x", "data": {"message": "rate limit"}}))
 
     async def test_every_request_is_announced_before_it_starts(self):
@@ -181,7 +183,7 @@ class CodexTest(SessionBase):
         self.out(2, done)
         s = CodexSession(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
         seen = []
-        s.sending = lambda: seen.append("sending")
+        s.sending = lambda: seen.append("sending") or len(seen) < 6
         await s.start("one")
         await s.send("hint")
         async with asyncio.timeout(20):
@@ -191,6 +193,19 @@ class CodexTest(SessionBase):
                     break
         await s.close()
         self.assertEqual(seen, ["sending", "Turn", "sending", "Turn", "Done"])
+
+    async def test_a_request_that_may_not_be_paid_is_not_sent(self):
+        self.out(1, {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+        s = CodexSession(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
+        allowed, seen = [True, False], []
+        s.sending = lambda: allowed.pop(0)
+        await s.start("one")
+        await s.send("hint")
+        async with asyncio.timeout(20):
+            async for ev in s.events():
+                seen.append(type(ev).__name__)
+        await s.close()
+        self.assertEqual((seen, allowed), (["Turn", "Done"], []))
 
     async def test_usage_limit(self):
         codex = [{"message": "You've hit your usage limit."}, {"message": "slow down", "status": 429},

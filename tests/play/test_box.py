@@ -23,7 +23,7 @@ from ctfsolve.play.types import Chal, Service
 
 DNS = {
     "ctf.example": ["93.184.216.10", "2606:2800:220:1::10"],
-    "alias-of-platform.example": ["93.184.216.10"],
+    "alias-of-platform.example": ["93.184.216.10"], "svc-93-184-216-60": ["93.184.216.61"],
     "v6-of-platform.example": ["2606:2800:220:1::10", "93.184.216.77"],
     "pwn.example": ["93.184.216.50"],
     "web.example": ["93.184.216.51", "93.184.216.52"],
@@ -48,6 +48,13 @@ class ParseServicesTest(unittest.TestCase):
 
     def parse(self, conn="", desc="", platform="https://ctf.example/", lab=False):
         return parse_services(Chal("1", "x", connection_info=conn, description=desc), platform_url=platform, local_lab=lab)
+
+    def test_two_addresses_never_share_a_name(self):
+        """The ports of a name are all forwarded to one address."""
+        ok, rejected = parse_services(Chal("1", "x", connection_info="nc 93.184.216.60 1001\nnc svc-93-184-216-60 1002"),
+                                      platform_url="https://ctf.example")
+        self.assertEqual([(x.ip, x.port) for x in ok], [("93.184.216.60", 1001)])
+        self.assertIn("taken", rejected[0])
 
     def test_allowed_forms(self):
         for text, want in {
@@ -456,7 +463,9 @@ class DockerBoxTest(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_start_leaves_nothing(self):
         a = self.box("a", [self.service.port])
         task = asyncio.create_task(a.start())
-        await asyncio.sleep(1)
+        while not docker("network", "ls", "-q", "--filter", f"label={box.RUN_LABEL}={self.run_id}"):
+            await asyncio.sleep(0.02)
+        self.assertFalse(task.done())
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
