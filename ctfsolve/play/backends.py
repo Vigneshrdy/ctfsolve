@@ -184,22 +184,37 @@ class ClaudeSession:
     async def events(self) -> AsyncIterator[SessionEvent]:
         usage: dict = {}
         model, text, stop = self.stage.model, "", ""
+        written = None      # characters of the message being received, thinking included; None between messages
+
+        def turn(output: int) -> Turn:
+            return Turn(Usage(usage.get("input_tokens", 0), usage.get("cache_creation_input_tokens", 0),
+                              usage.get("cache_read_input_tokens", 0), output), model, text, stop)
+
         async for ev in self.cli.lines():
             kind = ev.get("type")
+            starts = (ev.get("event") or {}).get("type") == "message_start"
+            if written is not None and (starts or kind == "result"):    # the CLI gave this one up and tries again
+                stop = "aborted"
+                yield turn(max(usage.get("output_tokens", 0), written // 4))
+                written = None
             if kind == "stream_event":
                 inner = ev.get("event", {})
                 if inner.get("type") == "message_start":
                     m = inner["message"]
                     usage, model, text, stop = dict(m.get("usage") or {}), m.get("model", model), "", ""
+                    written = 0
                 elif inner.get("type") == "content_block_delta":
-                    text += inner.get("delta", {}).get("text", "")
+                    delta = inner.get("delta", {})
+                    text += delta.get("text", "")
+                    written = (written or 0) + len(delta.get("text", "") + delta.get("partial_json", ""))
                 elif inner.get("type") == "message_delta":
                     usage.update({k: v for k, v in (inner.get("usage") or {}).items() if v is not None})
                     stop = inner.get("delta", {}).get("stop_reason") or ""
                 elif inner.get("type") == "message_stop":
-                    yield Turn(Usage(usage.get("input_tokens", 0), usage.get("cache_creation_input_tokens", 0),
-                                     usage.get("cache_read_input_tokens", 0), usage.get("output_tokens", 0)),
-                               model, text, stop)
+                    written = None
+                    yield turn(usage.get("output_tokens", 0))
+            elif kind == "system" and ev.get("subtype") == "thinking_tokens" and written is not None:
+                written += 4 * ev.get("estimated_tokens_delta", 0)
             elif kind == "rate_limit_event":
                 info = ev.get("rate_limit_info") or {}
                 if info.get("status") == "rejected":

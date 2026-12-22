@@ -82,6 +82,16 @@ class ClaudeTest(SessionBase):
         await s.start("first")
         return s
 
+    async def test_a_message_the_cli_gave_up_is_still_paid(self):
+        """It has no final usage, so the CLI's running estimate of the thinking and the text received count."""
+        thinking = {"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 900, "estimated_tokens_delta": 900}
+        cut = [self.stream()[0], thinking, *self.stream()[1:2]]
+        failed = {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "x"}
+        got = await self.collect(await self.start(*cut, *self.stream(), *cut, failed), 4)
+        self.assertEqual([(e.usage.output, e.stop_reason) for e in got[:3]], [(900, "aborted"), (40, "tool_use"), (900, "aborted")])
+        self.assertEqual(got[0].usage.cache_read, 900)
+        self.assertIsInstance(got[3], Failed)
+
     async def test_isolated_child_and_required_flags(self):
         s = await self.start(*self.stream())
         private = s.cli.dir

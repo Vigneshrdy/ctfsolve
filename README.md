@@ -38,6 +38,8 @@ the challenge shows `needs you` with the candidate.
 **What a solver can reach.** Only the services that the platform lists for its challenge. Not the internet, this machine, the
 platform or other challenges. `--local-lab` permits services with private addresses.
 
+**Look.** The interface is animated (about a fifth of one CPU core). `TEXTUAL_ANIMATIONS=none` turns all motion off.
+
 **Keys.** `p` pause, `s` skip, `r` retry, `x` race a second model, `h` hint, `f` submit a flag, `o` open the files, `w` live
 window of the solver, `l` log, `c` settings (saved to `config.toml`), `q` quit.
 

@@ -20,6 +20,8 @@ worker.py    one stage: caps, loop detection, handoff note
     `-- gate.py       the only caller of platform.submit
 db.py        challenges, commands, submissions, token usage, settings of the run
 remote.py    the same stage on another machine: signed HTTP over the tailnet
+tui.py       terminal interface: one live lane per running solver, table, log, settings; tui_art.py draws its animated parts
+windows.py   one tmux window per running session
 ```
 
 Rules that hold everywhere:
