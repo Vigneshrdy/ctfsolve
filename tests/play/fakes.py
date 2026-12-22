@@ -41,7 +41,7 @@ class FakePlatform:
         return self.chals[cid].solved
 
     async def attempts(self, cid):
-        return self.chals[cid].attempts
+        return self.chals[cid].attempts, self.chals[cid].max_attempts
 
     async def identity(self):
         return self.account

@@ -21,6 +21,7 @@ from .bus import Bus
 from .config import PlayConfig, Stage, save
 from .control import ConnectError
 from .db import DB
+from .gate import ABANDONED
 from .mcp import ToolServer
 from .shape import clean
 from .triage import triage
@@ -68,6 +69,9 @@ class Host:
 
     def __post_init__(self) -> None:
         self.slots, self.down = self.cap, self.remote is not None      # a worker is used once it answered
+
+
+GONE = "no longer listed on the platform"
 
 
 def folder(cid: str) -> str:
@@ -122,6 +126,7 @@ class Engine:
         self.active: dict[str, Active] = {}
         self.boxes: dict[str, Box] = {}         # insertion order = least recently used first
         self._scope: dict[str, list[Service]] = {}      # what each box may reach
+        self._revoked: set[str] = set()                 # idle boxes whose scope is out of date
         self.failed = ""                        # why the whole run stopped, if it did
         self.ready = asyncio.Event()
         self.ready.set()
@@ -225,7 +230,10 @@ class Engine:
         for c in chals:
             known = self.db.chal(c.id) is not None
             fresh = self.db.put_chal(c)
-            st = self.db.state(c.id)["status"]
+            row = self.db.state(c.id)
+            st = row["status"]
+            if st == Status.SKIPPED.value and row["reason"] == GONE:
+                self._set(c.id, status=Status.WAITING if row["stage"] else Status.NEW, reason="")
             if c.solved:
                 if st != Status.SOLVED.value:
                     self.db.set(c.id, status=Status.SOLVED, reason="solved on the platform")
@@ -251,13 +259,27 @@ class Engine:
             self._set(cid, status=Status.WAITING, reason="the service address changed")
             self._halt(cid)
 
+    async def _recheck(self, listed: set[str]) -> None:
+        """A container lives on between stages, so what it may reach must follow every successful listing."""
+        for c in self.db.chals():
+            if c.id not in listed and self.db.state(c.id)["status"] in OPEN:
+                self._set(c.id, status=Status.SKIPPED, reason=GONE)
+                self._halt(c.id)
+        for cid in [k for k in self.boxes if k not in self.active]:
+            services, _ = await asyncio.to_thread(self.parse_services, self.db.chal(cid))
+            if cid not in listed or services != self._scope.get(cid):
+                self._revoked.add(cid)              # the scheduler removes it, so that no stage is starting in it
+        self.wake.set()
+
     async def _poll_loop(self) -> None:
         delay = base = self.cfg.limits.poll_seconds
         while True:
             await asyncio.sleep(delay)
             try:
-                for cid in self._intake(await self.platform.poll()):
+                chals = await self.platform.poll()
+                for cid in self._intake(chals):
                     await self._rescope(cid)
+                await self._recheck({c.id for c in chals})
                 await self._score()
                 delay = base
             except Exception as e:
@@ -362,7 +384,8 @@ class Engine:
     async def _trim(self) -> None:
         """Remove containers of finished challenges, then the oldest idle ones above the limit."""
         idle = [k for k in self.boxes if k not in self.active]
-        closed = [k for k in idle if self.db.state(k)["status"] not in OPEN]
+        closed = [k for k in idle if self.db.state(k)["status"] not in OPEN or k in self._revoked]
+        self._revoked.clear()
         kept = [k for k in idle if k not in closed]
         gone = closed + kept[:max(0, len(kept) - IDLE_BOXES)]
         gone += [k for k in self.placed if self._host(k).remote and k not in self.active
@@ -533,6 +556,7 @@ class Engine:
             else:
                 box = await self._box(chal, services)
                 res = await triage(chal, box, self.db, evidence_dir=evidence, pattern=pattern, bus=self.bus)
+            self.db.put(f"candidates:{cid}", res.candidates)        # all that the gate accepts from triage
             self._set(cid, stage=1, brief=res.brief, flag_re=pattern.pattern)
             if len(res.candidates) == 1:
                 g = await self.gate.submit(cid, res.candidates[0], source="triage")
@@ -544,7 +568,8 @@ class Engine:
         for row in self.db.submissions(cid):    # found earlier but never answered: settle it before spending tokens
             if row["status"] in ("pending", "unknown", "queued"):
                 if row["status"] != "queued" and chal.max_attempts:     # it may have used an attempt already
-                    if force:
+                    if force:                       # go on without it: it no longer holds the other candidates
+                        self.db.put_submission(cid, row["flag"], ABANDONED)
                         continue
                     if not await self.gate.is_solved(cid):
                         return self._set(cid, status=Status.NEEDS_YOU, reason=f"no answer for {flags.mask(row['flag'])} and "
@@ -565,15 +590,16 @@ class Engine:
         chal, st = self.db.chal(cid), self.db.state(cid)
         stage = self.cfg.stages[min(stage_no, len(self.cfg.stages)) - 1]
         on_usage, used = lambda tokens, usd: self._budget_reason(), self._attempt_used(cid, stage_no)
+        admit = lambda: self._held(self._host(cid))
         if remote := self._host(cid).remote:
-            run = remote.make_stage_run(chal, stage, stage_no, services, self.cfg, on_usage, self.ready, used)
+            run = remote.make_stage_run(chal, stage, stage_no, services, self.cfg, on_usage, self.ready, used, admit)
         else:
             box = await self._box(chal, services)
             _, evidence = self._paths(cid)
             tools = Tools(chal, box, self.db, self.gate, self.bus, self.cfg, evidence, stage_no,
                           f"{stage.backend}:{stage.model}", self.ready)
             run = StageRun(chal, stage, stage_no, tools, self.server, self.db, self.bus, self.make_session, on_usage,
-                           used)
+                           used, admit)
         await self.ready.wait()                 # all of this may have changed during the setup
         if self.db.state(cid)["status"] == Status.SOLVED.value:
             run.tools.solved.set()
@@ -763,6 +789,9 @@ class Engine:
             self._limit(res, self._host(cid))
         elif res.outcome == "failed":
             self._attempt_over(cid, stage_no)
+        else:                                       # the main session goes on, so the status stays its own
+            self.bus.emit("notice", level="warn", text=f"{chal.name}: the raced model stopped: "
+                                                       f"{res.reason or res.outcome}"[:300])
 
     async def hint(self, cid: str, text: str) -> str:
         if not text.strip():

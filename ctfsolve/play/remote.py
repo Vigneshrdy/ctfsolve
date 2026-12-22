@@ -68,7 +68,7 @@ MAX_FILE = 512 << 20
 MAX_TOTAL = 1 << 30             # attachments of one challenge
 MAX_FILES = 200
 CHUNK = 1 << 16
-OUTCOMES = ("solved", "failed", "refused", "limited", "error", "stopped", "needs_you")
+OUTCOMES = ("solved", "failed", "refused", "limited", "error", "stopped", "needs_you", "held")
 _KEY = re.compile(r"[0-9a-f]{32}")
 
 
@@ -221,6 +221,13 @@ class _RelayDB(DB):
         path = Path(r["evidence"])
         output = path.read_bytes() if path.exists() else b""
         job.send("run", **about, seen=r["seen"], exit_code=r["exit_code"], output=base64.b64encode(output).decode())
+
+    def reserve(self, key, usd) -> None:
+        """Each request that reports late is announced. The orchestrator ends its reservation itself, with the usage."""
+        super().reserve(key, usd)
+        for job in self.jobs:
+            if usd > 0 and job.run and job.run.ref == key:
+                job.send("owe")
 
     def add_usage(self, cid, stage, backend, model, **counts) -> None:
         super().add_usage(cid, stage, backend, model, **counts)
@@ -726,9 +733,9 @@ class RemoteMachine:
 
     def make_stage_run(self, chal: Chal, stage: Stage, stage_no: int, services: list[Service], cfg: PlayConfig,
                        on_usage: Callable[[int, float], str], ready: asyncio.Event | None = None,
-                       used: tuple[int, float] = (0, 0.0)) -> RemoteRun:
+                       used: tuple[int, float] = (0, 0.0), admit: Callable[[], str] = lambda: "") -> RemoteRun:
         require_orchestrator_submit(cfg)
-        return RemoteRun(self, chal, services, stage, stage_no, cfg, on_usage, ready, used)
+        return RemoteRun(self, chal, services, stage, stage_no, cfg, on_usage, ready, used, admit)
 
     async def drop(self, cid: str) -> None:
         """Delete everything the worker keeps for a challenge; stops it first if it is still running."""
@@ -761,7 +768,8 @@ class RemoteRun:
     def __init__(self, machine: RemoteMachine, chal: Chal, services: list[Service], stage: Stage | None = None,
                  stage_no: int = 0, cfg: PlayConfig | None = None,
                  on_usage: Callable[[int, float], str] = lambda tokens, usd: "", ready: asyncio.Event | None = None,
-                 used: tuple[int, float] = (0, 0.0)):
+                 used: tuple[int, float] = (0, 0.0), admit: Callable[[], str] = lambda: ""):
+        self.admit = admit
         self.m, self.chal, self.services, self.stage, self.stage_no = machine, chal, services, stage, stage_no
         self.cfg, self.on_usage, self.ready = cfg or PlayConfig(), on_usage, ready
         self.source = f"{stage.backend}:{stage.model}" if stage else "triage"
@@ -822,8 +830,8 @@ class RemoteRun:
     async def play(self, path: str, msg: dict) -> dict:
         """Start the job and replay its stream; returns the result message. Always leaves the worker stopped."""
         msg |= await self.m._describe(self.chal, self.services)
-        if self.stage and (why := self.on_usage(0, 0.0)):       # reached while the attachments were sent
-            return {"outcome": "failed", "note": "", "reason": why, "resets_at": None}
+        if self.stage and (why := self.admit()):                # reached while the attachments were sent
+            return {"outcome": "held", "note": "", "reason": why, "resets_at": None}
         msg |= {"job": self.job, "paused": self._paused()}
         beat = asyncio.create_task(self._beats())
         ended = False
@@ -883,6 +891,8 @@ class RemoteRun:
             task.add_done_callback(self.submits.discard)
         elif kind == "session":
             self._owe(self.late)
+        elif kind == "owe":
+            self._owe(True)
         elif kind == "log":
             bus.emit("log", cid, stage=self.stage_no, text=clean(m["text"])[:1000])
         elif kind == "action":
@@ -912,8 +922,9 @@ class RemoteRun:
         cid, cost, counts = self.chal.id, cost_usd(model, u, self.cfg.prices, self.stage.model), asdict(u)
         self.total_turns += 1
         self.cost += cost
-        self._owe(self.late and u.total == 0)
-        self.m.db.add_usage(cid, self.stage_no, self.stage.backend, model, turns=1, cost=cost, **counts)
+        with self.m.db.atomic():
+            self._owe(self.late and u.total == 0)
+            self.m.db.add_usage(cid, self.stage_no, self.stage.backend, model, turns=1, cost=cost, **counts)
         self.m.bus.emit("usage", cid, model=model, stage=self.stage_no, cost=cost, **counts)
         self.m.bus.emit("chal", cid, turns=self.total_turns)
         reason = self.on_usage(u.total, cost)

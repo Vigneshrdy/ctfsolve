@@ -457,7 +457,18 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         p = await self.platform()
         await p.download(self.dest)
         self.ctfd.challenges[cid]["tries"] = 2
-        self.assertEqual(await p.attempts(str(cid)), 2)
+        self.ctfd.challenges[cid]["max_attempts"] = 4
+        self.assertEqual(await p.attempts(str(cid)), (2, 4))
+
+    async def test_identity_is_the_credential_that_logs_in(self):
+        """Elsewhere than on CTFd nobody confirms the username that was typed next to a token."""
+        seen = []
+        for login in ({"token": "a"}, {"token": "b"}, {"token": ""}):
+            p = CTFPlatform("http://127.0.0.1:1", username="me", password="x", **login)
+            p._client = object()
+            with mock.patch.object(CTFPlatform, "_is_ctfd", False):
+                seen.append(await p.identity())
+        self.assertEqual((len(set(seen)), seen[2]), (3, "user me"))
 
 
 if __name__ == "__main__":

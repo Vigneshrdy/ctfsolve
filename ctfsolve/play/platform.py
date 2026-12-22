@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import tempfile
 import time
 from contextvars import ContextVar
@@ -44,7 +43,7 @@ from ctfdl.core import EventEmitter, ExportConfig
 from ctfdl.rendering.context import TemplateEngineContext
 from slugify import slugify
 
-from .box import MIN_FREE, public_address
+from .box import public_address, write_reserved
 from .types import Chal, Score, Submit, SubmitResult
 
 log = logging.getLogger(__name__)
@@ -221,20 +220,22 @@ class CTFPlatform:
                 return Score(row.name, row.score, row.rank)
         return Score(self._username or "")
 
-    async def attempts(self, chal_id: str) -> int | None:
+    async def attempts(self, chal_id: str) -> tuple[int | None, int | None]:
         self._connected()
         if not self._is_ctfd:
-            return None
-        used = (await self._get(Endpoints.Challenges.detail(str(chal_id)))).get("attempts")
-        return used if type(used) is int and used >= 0 else None
+            return None, None
+        now = await self._get(Endpoints.Challenges.detail(str(chal_id)))
+        used, limit = (n if type(n) is int and n >= 0 else None for n in (now.get("attempts"), now.get("max_attempts")))
+        return used, limit
 
     async def identity(self) -> str:
         self._connected()
         if self._is_ctfd:
             me = await self._get(Endpoints.Auth.ME)
             return f"user {int(me['id'])}, team {me.get('team_id') or '-'}"
-        return f"user {self._username}" if self._username else \
-            "token " + hashlib.sha256(str(self._token).encode()).hexdigest()[:16]
+        # connect() prefers the token, and then nothing checks the username
+        return "token " + hashlib.sha256(self._token.encode()).hexdigest()[:16] if self._token else \
+            f"user {self._username}"
 
     async def _list(self) -> dict[str, dict | Challenge]:
         """One request: every visible challenge, as raw JSON on CTFd and as ctfbridge's model elsewhere."""
@@ -431,9 +432,9 @@ class CTFPlatform:
                 if r.status_code != 200:
                     break
                 async for chunk in r.aiter_bytes(1 << 20):
-                    out.write(chunk)
-                    if out.tell() > self.max_file or shutil.disk_usage(self._dest).free < MIN_FREE:
+                    if out.tell() + len(chunk) > self.max_file:
                         raise PlatformError("attachment too large")
+                    write_reserved(out, chunk)
                 return "text/html" in r.headers.get("content-type", "")
         raise PlatformError("attachment not available")
 

@@ -17,7 +17,7 @@ import tempfile
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Protocol
+from typing import AsyncIterator, Callable, Protocol
 
 from .config import Stage
 
@@ -233,6 +233,7 @@ class _TurnBasedSession:
         self.inbox: asyncio.Queue[str] = asyncio.Queue()
         self.sid = ""
         self.text = ""
+        self.sending: Callable[[], None] = lambda: None     # called before each request that costs money
 
     def command(self) -> tuple[list[str], dict[str, str]]:
         raise NotImplementedError
@@ -250,6 +251,7 @@ class _TurnBasedSession:
         while True:
             message = await self.inbox.get()
             self.text, answered = "", False
+            self.sending()
             argv, env = self.command()
             await self.cli.spawn(argv, child_env(env), stdin=True)
             self.cli.proc.stdin.write(message.encode())
@@ -280,12 +282,12 @@ def _is_limit(error: dict | str) -> bool:
     """A status decides; without one, the error code or the wording. Other fields, such as a request id, say nothing."""
     if isinstance(error, str):
         return bool(_LIMIT.search(error))
-    if isinstance(error.get("data"), dict):
-        return _is_limit(error["data"])
-    for key in ("statusCode", "status_code", "status", "code"):
-        if str(error.get(key)).isdecimal():
-            return int(error[key]) == 429
-    return any(_is_limit(str(error.get(key) or "")) for key in ("code", "type", "message"))
+    data = error["data"] if isinstance(error.get("data"), dict) else {}
+    for part in (error, data):
+        for key in ("statusCode", "status_code", "status", "code"):
+            if str(part.get(key)).isdecimal():
+                return int(part[key]) == 429
+    return bool(data) and _is_limit(data) or any(_is_limit(str(error.get(key) or "")) for key in ("code", "type", "message"))
 
 
 class CodexSession(_TurnBasedSession):

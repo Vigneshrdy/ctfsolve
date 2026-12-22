@@ -169,6 +169,28 @@ class CodexTest(SessionBase):
                       {"message": "boom, request 429"}, "exit after 429 lines"):
             self.assertFalse(backends._is_limit(error), error)
         self.assertTrue(backends._is_limit("unexpected status 429 from the server"))
+        self.assertTrue(backends._is_limit({"status": 429, "data": {}}))
+        self.assertTrue(backends._is_limit({"status": 429, "data": {"message": "x"}}))
+        self.assertFalse(backends._is_limit({"status": 500, "data": {"message": "rate limit"}}))
+        self.assertTrue(backends._is_limit({"message": "x", "data": {"message": "rate limit"}}))
+
+    async def test_every_request_is_announced_before_it_starts(self):
+        """A hint that waited for the answer is a second paid request."""
+        done = {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}
+        self.out(1, {"type": "thread.started", "thread_id": "T1"}, done)
+        self.out(2, done)
+        s = CodexSession(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
+        seen = []
+        s.sending = lambda: seen.append("sending")
+        await s.start("one")
+        await s.send("hint")
+        async with asyncio.timeout(20):
+            async for ev in s.events():
+                seen.append(type(ev).__name__)
+                if seen[-1] == "Done":
+                    break
+        await s.close()
+        self.assertEqual(seen, ["sending", "Turn", "sending", "Turn", "Done"])
 
     async def test_usage_limit(self):
         codex = [{"message": "You've hit your usage limit."}, {"message": "slow down", "status": 429},

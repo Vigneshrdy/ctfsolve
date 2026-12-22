@@ -2,12 +2,14 @@
 
 import asyncio
 import base64
+import codecs
 import tempfile
 import unittest
 from pathlib import Path
 
 from ctfsolve.play.bus import Bus
 from ctfsolve.play.db import DB
+from ctfsolve.play.flags import GENERIC
 from ctfsolve.play.gate import Gate, has_evidence
 from ctfsolve.play.types import Chal, Status, Submit, SubmitResult
 
@@ -25,6 +27,7 @@ class FakePlatform:
         self.solved_checks = 0
         self.connects = 0
         self.used = 0                # attempts according to the platform, None if it does not say, or an exception
+        self.max = None              # the limit it reports, None if it does not say
 
     async def submit(self, cid, flag):
         self.sent.append((cid, flag))
@@ -46,7 +49,7 @@ class FakePlatform:
     async def attempts(self, cid):
         if isinstance(self.used, BaseException):
             raise self.used
-        return self.used
+        return self.used, self.max
 
 
 class GateTest(unittest.IsolatedAsyncioTestCase):
@@ -149,13 +152,21 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_blocked("no_evidence")
 
     async def test_encoded_guess_is_typed_but_copied_ciphertext_is_not(self):
-        for name, coded in (("base64", base64.b64encode(FLAG.encode()).decode()), ("hex", FLAG.encode().hex())):
-            with self.subTest(name):
-                self.run_cmd(f"echo {coded} | decode", FLAG)
-                await self.assert_blocked("no_evidence")
-                self.run_cmd("cat cipher.txt", coded, cid="2")
-                self.run_cmd(f"echo {coded} | decode", FLAG, cid="2")
-                self.assertTrue(has_evidence(self.db.runs("2"), FLAG))
+        n = 10
+        for flag in (FLAG, "lactf{Q7}", "ab{cd9}"):
+            raw = flag.encode()
+            for name, coded in (("base64", base64.b64encode(raw).decode()),
+                                ("shifted", base64.b64encode(b"xy" + raw + b"z").decode()),
+                                ("url", base64.urlsafe_b64encode(raw).decode()), ("hex", raw.hex()),
+                                ("spaced", raw.hex(" ").upper()), ("rot13", codecs.encode(flag, "rot13"))):
+                with self.subTest(name, flag=flag):
+                    typed, copied, n = str(n), str(n + 1), n + 2        # nothing is left over from another round
+                    for cid in (typed, copied):
+                        self.db.put_chal(Chal(cid, cid))
+                    self.run_cmd("cat cipher.txt", coded, cid=copied)
+                    for cid in (typed, copied):
+                        self.run_cmd(f"echo '{coded}' | decode", flag, cid=cid)
+                    self.assertEqual([has_evidence(self.db.runs(c), flag) for c in (typed, copied)], [False, True])
 
     async def test_source_fragment_found_by_triage_is_not_sent(self):
         fragment = 'lactf{" + secret("x") + "}'
@@ -164,6 +175,15 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.db.add_run("1", 1, 0, "triage", 0, path)
         await self.assert_blocked("no_evidence", fragment)
         self.assertEqual(self.db.submission("1", fragment)["status"], "unproven")
+
+    async def test_triage_output_counts_only_for_what_triage_proposed(self):
+        self.db.set("1", flag_re=GENERIC.pattern)
+        path = self.dir / "triage.txt"
+        path.write_text("FLAG\ts.css\tbody{color:red}\nFLAG\ts.css\tsomeCTF{abc_def}\n")
+        self.db.add_run("1", 1, 0, "triage", 0, path)
+        self.db.put("candidates:1", ["someCTF{abc_def}"])
+        await self.assert_blocked("no_evidence", "body{color:red}")
+        self.assertEqual((await self.submit("someCTF{abc_def}")).status, "wrong")
 
     async def test_a_crib_is_not_the_whole_flag(self):
         self.run_cmd("python3 xor.py --crib 'lactf{' --guess text", FLAG)
@@ -329,6 +349,29 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.submit()).status, "needs_you")
         self.assertEqual(self.platform.sent, [])
 
+    async def test_a_limit_that_changed_since_the_last_poll_counts(self):
+        self.run_cmd("x", FLAG)
+        for cached in (5, 0):                       # lowered, or introduced
+            self.limit(cached)
+            self.platform.used, self.platform.max = 2, 3
+            for manual in (False, True):
+                self.assertEqual((await self.submit(manual=manual)).status, "needs_you")
+        self.assertEqual(self.platform.sent, [])
+        self.platform.max = 0                       # lifted
+        self.assertEqual((await self.submit()).status, "wrong")
+
+    async def test_a_lost_answer_holds_every_other_candidate(self):
+        self.limit(5)
+        other = "lactf{another_find}"
+        self.run_cmd("x", f"{FLAG} {other}")
+        self.platform.answers = [Submit.UNKNOWN, Submit.CORRECT]
+        got = await asyncio.gather(self.submit(), self.submit(other))
+        self.assertEqual([r.status for r in got], ["needs_you"] * 2)
+        self.assertEqual(self.platform.sent, [("1", FLAG)])
+        self.db.put_submission("1", FLAG, "abandoned")          # the operator pressed r
+        self.assertEqual((await self.submit()).status, "needs_you", "that one stays with the operator")
+        self.assertEqual((await self.submit(other)).status, "correct")
+
     async def test_already_solved_does_not_credit_our_flag(self):
         self.run_cmd("x", FLAG)
         self.platform.answers = [Submit.ALREADY]
@@ -436,7 +479,7 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.limit(4)
         self.run_cmd("x", FLAG + "lactf{another_one}lactf{third_one}")
         await self.submit("lactf{invented_flag}")
-        self.platform.answers = [Submit.PAUSED, Submit.RATE_LIMITED, Submit.UNKNOWN, Submit.WRONG, Submit.WRONG]
+        self.platform.answers = [Submit.PAUSED, Submit.RATE_LIMITED, Submit.WRONG, Submit.UNKNOWN]
         await self.submit()
         await self.submit("lactf{another_one}")
         await self.submit("lactf{third_one}")

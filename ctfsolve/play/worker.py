@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import stat
 import time
 from contextlib import suppress
@@ -22,7 +21,7 @@ from typing import Callable
 
 from . import prompts
 from .backends import Done, Failed, RateLimited, Session, Turn
-from .box import MIN_FREE
+from .box import write_reserved
 from .bus import Bus
 from .config import PlayConfig, Stage
 from .db import DB
@@ -43,7 +42,7 @@ LATE_USAGE_WAIT = 60           # for backends that report tokens only once the m
 
 @dataclass(frozen=True)
 class StageResult:
-    outcome: str                # solved | failed | refused | limited | error | stopped | needs_you
+    outcome: str                # solved | failed | refused | limited | error | stopped | needs_you | held
     note: str = ""
     reason: str = ""
     resets_at: float | None = None
@@ -98,39 +97,57 @@ def stage_files(chal: Chal, work: Path) -> None:
     for src in chal.files:
         os.close(open_plain(src))
     listing = work.with_name(work.name + ".files")      # next to /work, where the container cannot write
-    done = json.loads(listing.read_text()) if work.exists() and listing.exists() else []
+    state = json.loads(listing.read_text()) if work.exists() and listing.exists() else {}
+    if isinstance(state, list):             # written by an earlier version
+        state = {"done": state}
+    done = state.get("done", [])
     work.mkdir(parents=True, exist_ok=True, mode=0o755)
+
+    def save(copying: dict | None = None) -> None:
+        tmp = listing.with_name(listing.name + ".tmp")
+        tmp.write_text(json.dumps({"done": done, "copying": copying}))
+        os.replace(tmp, listing)
+
     root = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for name in os.listdir(root):
-            if name.startswith(PART):           # left by an interrupted copy
-                with suppress(OSError):
-                    os.unlink(name, dir_fd=root)
+        if left := state.get("copying"):    # interrupted: the file is either complete under its name or not there
+            if left["name"] and _inode(left["name"], root) == left["inode"]:
+                done.append(left["key"])
+            with suppress(OSError):
+                os.unlink(left["part"], dir_fd=root)
+            save()
         for src in chal.files:
             with os.fdopen(open_plain(src), "rb") as f:
                 st = os.fstat(f.fileno())
                 key = [str(src), st.st_size, st.st_mtime_ns]
                 if key not in done:
-                    _copy(f, src.name, root)
+                    _copy(f, src.name, root, lambda **step: save({"key": key, **step}))
                     done.append(key)
-                    tmp = listing.with_name(listing.name + ".tmp")
-                    tmp.write_text(json.dumps(done))
-                    os.replace(tmp, listing)
+                    save()
     finally:
         os.close(root)
 
 
-def _copy(f, wanted: str, root: int) -> None:
+def _inode(name: str, root: int) -> int | None:
+    try:
+        return os.stat(name, dir_fd=root, follow_symlinks=False).st_ino
+    except OSError:
+        return None
+
+
+def _copy(f, wanted: str, root: int, note: Callable) -> None:
+    """`note` records each step before it happens, so that a killed copy can be told from a file of the solver."""
     part = PART + secrets.token_hex(8)
+    note(part=part, name="", inode=0)
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755, dir_fd=root)
         with os.fdopen(fd, "wb") as out:
+            inode = os.fstat(fd).st_ino
             while data := f.read(1 << 20):
-                if shutil.disk_usage(root).free < MIN_FREE:     # asked again for each piece: other copies run too
-                    raise OSError(errno.ENOSPC, "the disk is almost full")
-                out.write(data)
+                write_reserved(out, data)
         n, name = 0, wanted
         while True:
+            note(part=part, name=name, inode=inode)
             try:
                 return os.link(part, name, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
             except FileExistsError:
@@ -243,8 +260,10 @@ class StageRun:
 
     def __init__(self, chal: Chal, stage: Stage, stage_no: int, tools: Tools, server: ToolServer, db: DB, bus: Bus,
                  make_session: Callable[[Stage, str, str], Session], on_usage: Callable[[int, float], str],
-                 used: tuple[int, float] = (0, 0.0)):
+                 used: tuple[int, float] = (0, 0.0), admit: Callable[[], str] = lambda: ""):
         self.chal, self.stage, self.stage_no, self.tools = chal, stage, stage_no, tools
+        self.admit = admit                  # why no session may start now, or ""
+        self.unpriced = False
         self.server, self.db, self.bus, self.make_session = server, db, bus, make_session
         self.on_usage = on_usage            # (tokens, usd) -> reason to stop, or ""
         self.session: Session | None = None
@@ -292,7 +311,14 @@ class StageRun:
         self.db.reserve(self.ref, max(0.0, self.stage.budget_usd - self.cost) if on else 0)
 
     async def _talk(self, first_message: str) -> StageResult:
-        self._owe(getattr(self.session, "late_usage", False))
+        if late := getattr(self.session, "late_usage", False):
+            self.session.sending = lambda: self._owe(True)      # also for a hint that waited for the previous answer
+        ready = self.tools.ready
+        while ready and not ready.is_set():
+            await ready.wait()
+        if why := self.admit():             # nothing awaits between this check and the start
+            return StageResult("held", reason=why)
+        self._owe(late)
         await self.session.start(first_message)
         nudges = NUDGES
         asked_at, last_turn = None, 0       # when the handoff note was requested, and how long it may take
@@ -307,6 +333,8 @@ class StageRun:
                 return StageResult("error", self.note(), "session ended")
             if isinstance(ev, Turn):
                 self._account(ev)
+                if self.unpriced:           # every further turn would cost an unknown amount
+                    return self._failed()
                 if self.tools.stop_reason and asked_at is None:
                     asked_at, last_turn = time.monotonic(), self.turns + 2
                 if asked_at and self.turns >= last_turn:
@@ -345,14 +373,16 @@ class StageRun:
         self.total_turns += 1
         cost = cost_usd(t.model, u, self.tools.cfg.prices, s.model)
         self.cost += cost
-        if getattr(self.session, "late_usage", False):
-            self._owe(u.total == 0)
+        with self.db.atomic():              # a crash must not lose both the reservation and what replaces it
+            if getattr(self.session, "late_usage", False):
+                self._owe(u.total == 0)
+            self.db.add_usage(self.chal.id, self.stage_no, s.backend, t.model, turns=1, input=u.input,
+                              cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
         if price(t.model, self.tools.cfg.prices) is None:
             self.tools.needs_you = (f"the CLI used {clean(t.model)[:60]}, which has no price; add it to [prices] in "
                                     "config.toml and press r")
             self.tools.end("model without a price")
-        self.db.add_usage(self.chal.id, self.stage_no, s.backend, t.model, turns=1, input=u.input,
-                          cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
+            self.unpriced = True
         self.bus.emit("usage", self.chal.id, model=t.model, stage=self.stage_no, input=u.input,
                       cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
         self.bus.emit("chal", self.chal.id, turns=self.total_turns)

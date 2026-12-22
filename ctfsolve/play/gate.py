@@ -8,6 +8,8 @@ correct, already_solved (the challenge is solved; this flag was not confirmed).
 from __future__ import annotations
 
 import asyncio
+import base64
+import codecs
 import inspect
 import logging
 import re
@@ -20,7 +22,7 @@ from typing import Callable
 from ..verify import normalize
 from .bus import Bus
 from .db import DB
-from .flags import CODE, body_of, derive_pattern, find_flags, is_placeholder, mask
+from .flags import CODE, body_of, derive_pattern, is_placeholder, mask
 from .types import Platform, Status, Submit, SubmitResult
 
 log = logging.getLogger(__name__)
@@ -28,6 +30,7 @@ log = logging.getLogger(__name__)
 COOLDOWNS = (0, 30, 120, 300)          # by number of wrong answers so far
 DONE = (Submit.CORRECT.value, Submit.ALREADY.value)
 UNCERTAIN = ("pending", Submit.UNKNOWN.value)
+ABANDONED = "abandoned"                # no answer, and the operator chose to go on without it
 MAX_UNKNOWN = 3
 NO_ANSWER = "no answer to the last try, which may have used an attempt"
 MAX_FLAG = 1000
@@ -35,8 +38,9 @@ MIN_BODY = 6
 PIECE = 4                              # typed fragments at least this long count as typing the flag
 
 _ANSI = re.compile(rb"\x1b\[[0-9;?]{0,32}[A-Za-z]")
-_TOKEN = re.compile(rb"(?:[0-9a-fA-F]{2}[ ,:]){5,}[0-9a-fA-F]{2}|[\w+/=-]{8,}")
 _GLUE = re.compile(r"[\s'\"\\+,]")     # what a shell or script can put between the pieces of a typed string
+_GLUE_B = re.compile(rb"[\s'\"\\+,]")
+_HEX_GLUE = re.compile(rb"\\x|0x|[\s'\"+,:]")
 
 
 @dataclass(frozen=True)
@@ -57,22 +61,42 @@ def _typed(target: str, history: str) -> bool:
     return all(covered)
 
 
+def _base64_core(data: bytes, before: int) -> bytes:
+    """The characters that every base64 text holding `data` has, if `before` bytes (mod 3) precede it."""
+    whole = base64.b64encode(b"\0" * before + data)
+    return whole[(before * 8 + 5) // 6:(before + len(data)) * 8 // 6]
+
+
+def _plain64(data: bytes) -> bytes:
+    return _GLUE_B.sub(b"", data.replace(b"-", b"+").replace(b"_", b"/"))
+
+
+def _plain_hex(data: bytes) -> bytes:
+    return _HEX_GLUE.sub(b"", data).lower()
+
+
+def _plain13(data: bytes) -> bytes:
+    return _GLUE_B.sub(b"", codecs.encode(data.decode("latin-1"), "rot13").encode("latin-1"))
+
+
 def _typed_encoded(cmd: str, text: str, shown: list[bytes]) -> bool:
     """True if a command holds the text as base64, hex or rot13 that the challenge had not shown before."""
-    data, exact = cmd.encode(), re.compile(re.escape(text))
-    if not find_flags(data, exact):
-        return False
-    own = _TOKEN.sub(lambda m: b" " if any(m[0] in s for s in shown) else m[0], data)
-    return bool(find_flags(own, exact))
+    raw, target = cmd.encode(), text.encode()
+    forms = [(_plain64, _plain64(_base64_core(target, n))) for n in range(3)]
+    forms += [(_plain_hex, target.hex().encode())]
+    if any(c.isalpha() for c in text):
+        forms += [(_plain13, _GLUE_B.sub(b"", target))]
+    return any(form in plain(raw) and not any(form in plain(s) for s in shown) for plain, form in forms)
 
 
-def has_evidence(runs, flag: str, description: str = "") -> bool:
+def has_evidence(runs, flag: str, description: str = "", triaged: bool = False) -> bool:
     """True if a command printed the flag without it having been typed first.
 
     `runs` is ordered by n, the order in which they started. An output is judged against every command that had
     started by the time it was complete. Once the flag or its body was typed, output holding the flag counts only if
     the body had already come out of the challenge before anything typed it. This catches guesses, also encoded ones,
     not a model that sets out to compute one: where a flag came from cannot be proven from commands and output alone.
+    Triage prints whatever resembles a flag, so its output counts only if it proposed this one (`triaged`).
     """
     body = body_of(flag)
     long_body = len(body) >= MIN_BODY
@@ -91,6 +115,8 @@ def has_evidence(runs, flag: str, description: str = "") -> bool:
         except OSError:
             continue
         shown.append(out)
+        if r["stage"] == 0 and not triaged:
+            continue
         if needle in out and (not typed or body_seen):
             return True
         if long_body and not typed and body_bytes in out:
@@ -141,7 +167,8 @@ class Gate:
                 self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: this looks like a piece of source code. "
                                     "Find out what the program prints or checks.")
-            if not await asyncio.to_thread(has_evidence, runs, flag, chal.description):
+            if not await asyncio.to_thread(has_evidence, runs, flag, chal.description,
+                                           flag in self.db.get(f"candidates:{cid}", [])):
                 self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: you typed this flag; no command derived it. "
                                     "Have a script compute and print it from the challenge data, then submit.")
@@ -180,8 +207,8 @@ class Gate:
                 return await self._solved(cid, uncertain[-1]["flag"], uncertain[-1]["source"], Submit.ALREADY.value)
             if state is None:
                 return self._unknown(cid, flag)
-            if prior in uncertain and self.db.chal(cid).max_attempts and not manual:
-                return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
+        if (uncertain or prior and prior["status"] == ABANDONED) and self.db.chal(cid).max_attempts and not manual:
+            return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
         return None
 
     async def _send(self, cid: str, flag: str, source: str, manual: bool) -> GateResult:
@@ -195,10 +222,12 @@ class Gate:
             chal = self.db.chal(cid)
             # The platform's counter lags behind ours between polls and includes teammates; trust the higher one.
             used = max(self.db.get(used_key, 0), chal.attempts)
-            if chal.max_attempts:
-                now = await self._attempts(cid)
+            # Read before every request: the organizers can change the limit. If this fails for a challenge without one,
+            # the request goes out: a platform that hides the details refuses the submission as well.
+            now, limit = await self._attempts(cid)
+            if limit := chal.max_attempts if limit is None else limit:
                 used = max(used, now or 0)
-                left = "unknown number of" if now is None else max(chal.max_attempts - used, 0)
+                left = "unknown number of" if now is None else max(limit - used, 0)
                 if now is None or left <= 1:        # the last one is never used from here, not even by hand
                     return self._hold(cid, flag, source, f"{left} attempt(s) left", "enter it on the platform")
 
@@ -231,7 +260,7 @@ class Gate:
                     state = await self.is_solved(cid)
                 if state:
                     return await self._solved(cid, flag, source, Submit.ALREADY.value)
-                if chal.max_attempts:               # it may have used one; only the operator risks another
+                if limit:                           # it may have used one; only the operator risks another
                     return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
                 if state is None or unknowns >= MAX_UNKNOWN:
                     return self._unknown(cid, flag)
@@ -275,14 +304,14 @@ class Gate:
             log.warning("solved check for %s failed: %s", cid, type(e).__name__)
             return None
 
-    async def _attempts(self, cid: str) -> int | None:
-        """Attempts used according to the platform right now, None if it does not say. CTFd cannot reserve one, so a teammate who submits in the
-        moment between this answer and our request can still make ours the last."""
+    async def _attempts(self, cid: str) -> tuple[int | None, int | None]:
+        """Attempts used and allowed according to the platform right now, None if it does not say. CTFd cannot reserve
+        one, so a teammate who submits between this answer and our request can still make ours the last."""
         try:
             return await self.platform.attempts(cid)
         except Exception as e:
             log.warning("attempts of %s not available: %s", cid, type(e).__name__)
-            return None
+            return None, None
 
     async def _reconnect(self) -> bool:
         try:
@@ -311,7 +340,7 @@ class Gate:
 
     def _hold(self, cid: str, flag: str, source: str, why: str, how: str) -> GateResult:
         prior = self.db.submission(cid, flag)
-        if prior is None or prior["status"] not in UNCERTAIN:      # an uncertain row must keep forcing the solved check
+        if prior is None or prior["status"] not in (*UNCERTAIN, ABANDONED):      # an uncertain row must keep forcing the solved check
             self.db.put_submission(cid, flag, "held", source)
         reason = f"{why}; candidate {mask(flag)} not sent, {how}"
         self.db.set(cid, status=Status.NEEDS_YOU, reason=reason)

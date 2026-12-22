@@ -9,6 +9,7 @@ to the address that was checked when the scope was parsed.
 from __future__ import annotations
 
 import asyncio
+import errno
 import html
 import os
 import random
@@ -18,6 +19,7 @@ import socket
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 from .types import Chal, ExecResult, Service
@@ -44,6 +46,19 @@ PTRACE = re.compile(r"\b(pwn|rev\b|revers|binary)", re.I)
 METADATA = {ip_address("169.254.169.254"), ip_address("168.63.129.16"), ip_address("100.100.100.200"),
             ip_address("fd00:ec2::254")}
 V4_IN_V6 = (IPv6Network("64:ff9b::/96"), IPv6Network("::/96"))
+
+
+_disk = Lock()
+
+
+def write_reserved(out, data: bytes) -> None:
+    """Write to an open file unless that would use the disk reserve. One writer at a time, in every thread, so that
+    two of them cannot count on the same free space."""
+    with _disk:
+        if shutil.disk_usage(out.fileno()).free - len(data) < MIN_FREE:
+            raise OSError(errno.ENOSPC, "the disk is almost full")
+        out.write(data)
+        out.flush()
 
 
 class BoxError(RuntimeError):

@@ -8,18 +8,22 @@ import os
 import sqlite3
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from ctfsolve.play import app
+from ctfsolve.play import app, box
 from ctfsolve.play import engine as engine_mod
 from ctfsolve.play import prompts, worker
-from ctfsolve.play.backends import Done, Failed, RateLimited, Turn, Usage
+from ctfsolve.play.backends import CodexSession, Done, Failed, RateLimited, Turn, Usage
 from ctfsolve.play.config import PlayConfig, Stage
 from ctfsolve.play.control import ConnectError
+from ctfsolve.play.db import DB
 from ctfsolve.play.engine import Engine
 from ctfsolve.play.gate import Gate
+from ctfsolve.play.prices import cost_usd
 from ctfsolve.play.triage import TriageResult
 from ctfsolve.play.types import Chal, Service, Submit, SubmitResult
 
@@ -55,6 +59,12 @@ class Base(unittest.IsolatedAsyncioTestCase):
             return TriageResult("brief of " + c.name, list(self.candidates))
         self.enterContext(mock.patch.object(engine_mod, "triage", fake_triage))
 
+    async def until(self, check, timeout=10):
+        async def wait():
+            while not check():
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(wait(), timeout)
+
     def config(self, **limits):
         cfg = PlayConfig()
         cfg.stages = [Stage("claude", HAIKU, "", 6, 0.05), Stage("claude", SONNET, "medium", 6, 0.5),
@@ -85,7 +95,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
             await e.stop()
 
     def status(self, e, cid):
-        return e.db.state(cid)["status"]
+        row = e.db.state(cid)
+        return row and row["status"]
 
     def models(self):
         return [s.stage.model for s in self.sessions]
@@ -238,6 +249,19 @@ class LimitsTest(Base):
         self.assertEqual(self.models(), [HAIKU, HAIKU])
         self.assertEqual(e.slots, 3)
 
+    async def test_errors_as_the_cli_reports_them(self):
+        parse = lambda error: CodexSession(Stage("codex", "x"), "", "u/k").parse({"type": "turn.failed", "error": error})
+        for error, status in (({"status": 429, "data": {}, "message": "slow"}, "waiting"),
+                              ({"status": 500, "request_id": "429", "message": "server error"}, "parked")):
+            with self.subTest(error=error), mock.patch.object(engine_mod, "ERROR_LIMIT", 1), \
+                    mock.patch.object(engine_mod, "LIMIT_WAIT", (3600,)):
+                self.root = self.root / "x"
+                e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [parse(error)]})
+                await e.start()
+                self.addAsyncCleanup(e.stop)
+                await self.until(lambda: self.briefed and self.status(e, "1") == status and not e.active)
+                self.assertEqual(e.slots, 3 if status == "waiting" else 6)
+
     async def test_global_budget_stops_new_work_but_keeps_polling(self):
         cfg = self.config(concurrency=1, global_tokens=1000)
         p = FakePlatform([chal("1"), chal("2")], {})
@@ -364,6 +388,48 @@ class LimitsTest(Base):
                 else:
                     self.assertEqual(self.status(e, "1"), "waiting")
 
+    async def test_pause_or_budget_after_the_last_check_of_the_engine_holds_the_session(self):
+        for what in ("budget", "pause"):
+            with self.subTest(what):
+                self.root = self.root / "x"
+                started, real = [], worker.StageRun.run
+                e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), {HAIKU: WIN}, self.config(global_usd=1))
+
+                async def start(session, message):
+                    started.append(message)
+                    await session.send(message)
+
+                async def run(stage_run, message):          # between the engine's check and the session's start
+                    asyncio.get_running_loop().call_soon(
+                        e.ready.clear if what == "pause" else lambda: e.db.put("unreported_usd", 5))
+                    return await real(stage_run, message)
+                with mock.patch.object(FakeSession, "start", start), mock.patch.object(worker.StageRun, "run", run):
+                    await e.start()
+                    self.addAsyncCleanup(e.stop)
+                    await asyncio.sleep(0.3)
+                    self.assertEqual(started, [])
+                if what == "budget":
+                    self.assertEqual(self.status(e, "1"), "waiting")
+                else:
+                    await e.pause(False)
+                    await self.until(lambda: self.status(e, "1") == "solved")
+
+    async def test_usage_and_its_reservation_change_together(self):
+        """Whatever a crash leaves on disk holds the reservation or the usage, never neither."""
+        seen, real = [], DB.add_usage
+
+        def add(db, *a, **kw):
+            with sqlite3.connect(self.root / ".ctfsolve" / "state.sqlite") as other:         # what survives if the process dies right here
+                held = json.loads(other.execute("SELECT value FROM kv WHERE key='reserved'").fetchone()[0])
+                seen.append((len(held), other.execute("SELECT COUNT(*) FROM usage").fetchone()[0]))
+            real(db, *a, **kw)
+        with mock.patch.object(FakeSession, "late_usage", True), mock.patch.object(DB, "add_usage", add):
+            cfg = self.config()
+            cfg.stages = cfg.stages[:1]
+            await self.finish(self.engine(FakePlatform([chal("1")], {}), {HAIKU: [("say", "a")]}, cfg))
+        self.assertTrue(seen)
+        self.assertEqual({held for held, _ in seen}, {1})
+
     async def test_idle_containers_are_limited_and_dropped_when_solved(self):
         p = FakePlatform([chal(str(i)) for i in range(4)], {})
         with mock.patch.object(engine_mod, "IDLE_BOXES", 2), mock.patch.object(engine_mod, "LIMIT_WAIT", (60,)):
@@ -387,6 +453,33 @@ class LimitsTest(Base):
         self.assertEqual((self.status(e, "1"), len(self.sessions)), ("needs_you", 1))
         self.assertIn("some-other-model", e.db.state("1")["reason"])
         self.assertGreater(e.db.usage("1")[-1]["cost"], 0)
+        self.assertEqual(sum(r["turns"] for r in e.db.usage("1")), 1, "no further turn at an unknown price")
+
+    def test_a_model_without_a_price_costs_what_the_configured_one_does(self):
+        u = Usage(150_000, 0, 0, 0)
+        self.assertEqual(cost_usd("odd", u, configured=HAIKU), cost_usd(HAIKU, u))
+        self.assertEqual(cost_usd("my-haiku-odd", u, configured=SONNET), cost_usd(SONNET, u))
+
+    async def test_a_raced_model_without_a_price_is_reported(self):
+        cfg = self.config()
+        cfg.options.race = True
+        odd = Turn(FakeSession.usage, "some-other-model", "", "tool_use")
+        go = asyncio.Event()
+
+        class Slow(FakeBox):
+            async def exec(self, cmd, timeout=60):
+                await go.wait()
+                return await super().exec(cmd, timeout)
+        e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), {HAIKU: WIN, SONNET: [odd] * 3}, cfg)
+        e.make_box = lambda c, work, services: Slow(work, FIND)
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await self.until(lambda: e.active and e.active["1"].runs)
+        await e.race("1")
+        await self.until(lambda: e.active["1"].racer.done())
+        self.assertTrue(any("some-other-model" in ev.data["text"] for ev in self.events if ev.kind == "notice"))
+        go.set()
+        await self.until(lambda: self.status(e, "1") == "solved")
 
     async def test_session_that_ignores_an_early_stop_gets_two_more_turns(self):
         cfg = self.config()
@@ -564,7 +657,17 @@ class ResumeTest(Base):
         e.db.put_chal(p.chals["1"])
         e.db.set("1", status="solving", stage=1)
         e.db.put_submission("1", FLAG, "correct", "claude:" + HAIKU)
+        await e.stop()
+        c = p.chals["1"]                            # as a download before the crash left it
+        c.dir = self.root / "misc" / "chal1"
+        c.dir.mkdir(parents=True)
+        db = DB(self.root / ".ctfsolve" / "state.sqlite")
+        db.put_chal(c)
+        db.put("account", p.account)
+        db.close()
+        e = self.engine(p, {}, resume=True)
         await self.finish(e)
+        self.assertIn(FLAG, (c.dir / "writeup.md").read_text())
         self.assertEqual((p.sent, self.sessions), ([], []))
         self.assertEqual(json.loads((self.root / "flags.json").read_text())[0]["flag"], FLAG)
 
@@ -590,12 +693,6 @@ class PollTest(Base):
         await e.start()
         self.addAsyncCleanup(e.stop)
         return e
-
-    async def until(self, check, timeout=10):
-        async def wait():
-            while not check():
-                await asyncio.sleep(0.01)
-        await asyncio.wait_for(wait(), timeout)
 
     async def test_teammate_solve_stops_the_solver(self):
         p = FakePlatform([chal("1")], {})
@@ -657,6 +754,30 @@ class PollTest(Base):
         self.assertEqual(await e.race("1"), f"racing {SONNET}")
         await self.until(lambda: e.active["1"].racer.done())
         self.assertEqual(self.models(), [HAIKU, HAIKU])
+
+    async def test_poll_removes_an_idle_container_with_a_revoked_service(self):
+        old, new = [Service("a.example", 1, "a.example")], []
+        for gone in (False, True):
+            with self.subTest(gone=gone), mock.patch.object(engine_mod, "LIMIT_WAIT", (3600,)):
+                self.root = self.root / "x"
+                p = FakePlatform([chal("1", connection_info="nc a.example 1")], {})
+                cfg = self.config()
+                e = self.engine(p, {HAIKU: [RateLimited(None, "limit")]}, cfg)
+                e.parse_services = lambda c: (old if c.connection_info else new, [])
+                cfg.limits.poll_seconds = 0.05
+                await e.start()
+                self.addAsyncCleanup(e.stop)
+                await self.until(lambda: self.status(e, "1") == "waiting" and not e.active)
+                await asyncio.sleep(0.2)
+                self.assertEqual(FakeBox.live, 1, "kept for the next stage")
+                listed = p.chals.pop("1")
+                if not gone:
+                    p.chals["1"] = chal("1")
+                await self.until(lambda: FakeBox.live == 0)
+                if gone:
+                    self.assertEqual(self.status(e, "1"), "skipped")
+                    p.chals["1"] = listed
+                    await self.until(lambda: self.status(e, "1") == "waiting")
 
     async def test_changed_service_replaces_the_container(self):
         old, new = [Service("a.example", 1, "a.example")], [Service("a.example", 2, "a.example")]
@@ -827,20 +948,63 @@ class HostFilesTest(unittest.TestCase):
         with mock.patch.object(worker.os, "link", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             worker.stage_files(c, work)
         self.assertEqual(names(), [], "no incomplete file under any name")
-        (work / ".part-dead").write_bytes(b"who")               # what a killed process leaves
-        with mock.patch.object(worker.os, "replace", side_effect=KeyboardInterrupt), \
-                self.assertRaises(KeyboardInterrupt):
-            worker.stage_files(c, work)
-        worker.stage_files(c, work)
-        self.assertEqual({(work / n).read_bytes() for n in names()}, {b"whole"})
-        self.assertIn("a.bin", names())
+        src.with_name(".part-real").write_bytes(b"attached")
+        c.files.append(src.with_name(".part-real"))
+        real = worker.os.unlink
+
+        def killed(path, **kw):             # the process dies before it can remove or record anything
+            if str(path).startswith(".part-"):
+                raise KeyboardInterrupt
+            return real(path, **kw)
+        for step in ("before", "after"):
+            work = self.dir / step
+            work.mkdir()
+            (work / ".part-mine").write_bytes(b"the solver's")
+            dies = {"unlink": killed} | ({"link": mock.Mock(side_effect=KeyboardInterrupt)} if step == "before" else {})
+            with self.subTest(step):
+                with mock.patch.multiple(worker.os, **dies), self.assertRaises(KeyboardInterrupt):
+                    worker.stage_files(c, work)
+                self.assertEqual(len(names()), 2 if step == "before" else 3)
+                for _ in range(2):
+                    worker.stage_files(c, work)
+                    self.assertEqual(names(), [".part-mine", ".part-real", "a.bin"])
+                self.assertEqual([(work / n).read_bytes() for n in names()], [b"the solver's", b"attached", b"whole"])
 
     def test_staging_keeps_the_disk_reserve(self):
         src = self.dir / "a.bin"
         src.write_bytes(b"x" * 10)
-        with mock.patch.object(worker, "MIN_FREE", 1 << 62), self.assertRaisesRegex(OSError, "almost full"):
+        with mock.patch.object(box, "MIN_FREE", 1 << 62), self.assertRaisesRegex(OSError, "almost full"):
             worker.stage_files(chal("1", files=[src]), self.dir / "w")
         self.assertEqual(list((self.dir / "w").iterdir()), [])
+
+        room, files = 3 << 20, []           # above the reserve, for eight writers with a MiB and a bit each
+        for i in range(8):
+            files.append(self.dir / f"f{i}")
+            files[-1].write_bytes(b"x" * ((1 << 20) + 1))
+        written = lambda: sum(p.stat().st_size for p in self.dir.glob("w[0-9]/*"))
+
+        def usage(fd):
+            free = box.MIN_FREE + room - written()
+            time.sleep(0.01)                # long enough for another writer to see the same
+            return mock.Mock(free=free)
+        failed = []
+
+        def copy(i):
+            try:
+                worker.stage_files(chal("1", files=[files[i]]), self.dir / f"w{i}")
+            except OSError:
+                failed.append(i)
+        least = []
+        with mock.patch.object(box.shutil, "disk_usage", usage), \
+                mock.patch.object(worker, "write_reserved",
+                                  lambda out, data: (box.write_reserved(out, data), least.append(room - written()))):
+            threads = [threading.Thread(target=copy, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertGreaterEqual(min(least), 0)
+        self.assertTrue(failed)
 
     def test_link_planted_after_the_check_is_not_followed(self):
         (self.dir / "host").mkdir()
