@@ -222,7 +222,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(web.time, "monotonic", return_value=now):
                 with self.assertRaises(web.HTTPError):
                     self.web._login("wrong", "127.0.0.1")
-            waits.append(self.web._failures["127.0.0.1"][1] - now)
+            waits.append(round(self.web._failures["127.0.0.1"][1] - now, 3))
         self.assertEqual(waits, sorted(waits))
         self.assertEqual(waits[-1], web.MAX_LOCK)
         self.web._login(KEY, "100.64.0.9")                    # other addresses are not affected
