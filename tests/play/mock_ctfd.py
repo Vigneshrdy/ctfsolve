@@ -50,7 +50,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 
 class MockCTFd:
-    def __init__(self, *, token="ctfd_mock_token_5f1d", username="player", password="mock-Passw0rd-77"):
+    def __init__(self, *, token="ctfd_mock_token_5f1d", username="player", password="mock-Passw0rd-77", host="127.0.0.1"):
         self.token, self.username, self.password = token, username, password
         self.challenges: dict[int, dict] = {}
         self.blobs: dict[str, bytes] = {}
@@ -69,10 +69,10 @@ class MockCTFd:
         self._ids = itertools.count(1)
         self._lock = threading.RLock()
         handler = type("Handler", (_Handler,), {"mock": self})
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self._server = ThreadingHTTPServer((host, 0), handler)
         self._server.daemon_threads = True
         self._server.block_on_close = False
-        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        self.url = f"http://{host}:{self._server.server_port}"
 
     def __enter__(self) -> MockCTFd:
         threading.Thread(target=self._server.serve_forever, args=(0.02,), daemon=True).start()

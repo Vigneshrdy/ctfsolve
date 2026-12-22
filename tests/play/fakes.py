@@ -12,6 +12,7 @@ from ctfsolve.play.types import Chal, ExecResult, Score, Submit, SubmitResult
 
 class FakePlatform:
     base_url = "http://ctf.invalid"
+    account = "user 1, team -"
 
     def __init__(self, chals: list[Chal], answers: dict[str, str]):
         self.chals, self.answers = {c.id: c for c in chals}, answers
@@ -41,6 +42,9 @@ class FakePlatform:
 
     async def attempts(self, cid):
         return self.chals[cid].attempts
+
+    async def identity(self):
+        return self.account
 
     async def score(self):
         return Score("me", sum(c.points for c in self.chals.values() if c.solved), 1)

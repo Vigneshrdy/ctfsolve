@@ -11,11 +11,12 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from ctfsolve.play import backends
 from ctfsolve.play.backends import (ClaudeSession, CodexSession, Done, Failed, OpenCodeSession, RateLimited, Turn,
                                     Usage)
 from ctfsolve.play.config import Stage
 from ctfsolve.play.mcp import TOOLS, ToolServer
-from ctfsolve.play.prices import cost_usd
+from ctfsolve.play.prices import cost_usd, price
 from ctfsolve.play.shape import shape
 
 from .fakes import call_tool
@@ -162,6 +163,13 @@ class CodexTest(SessionBase):
             self.assertNotIn("secret-path", " ".join(argv), "arguments are visible to other local users")
         self.assertEqual(self.calls()[1]["env"][CodexSession.KEY], "secret-path")
 
+    def test_other_errors_are_not_usage_limits(self):
+        for error in ({"status": 500, "request_id": "429", "message": "server error"},
+                      {"data": {"statusCode": 503, "message": "overloaded"}, "id": "429"},
+                      {"message": "boom, request 429"}, "exit after 429 lines"):
+            self.assertFalse(backends._is_limit(error), error)
+        self.assertTrue(backends._is_limit("unexpected status 429 from the server"))
+
     async def test_usage_limit(self):
         codex = [{"message": "You've hit your usage limit."}, {"message": "slow down", "status": 429},
                  {"code": "rate_limit_exceeded", "message": "later"}]
@@ -279,6 +287,8 @@ class PriceTest(unittest.TestCase):
 
     def test_haiku_long_prompt_tier_and_unknown_model(self):
         self.assertAlmostEqual(cost_usd("claude-haiku-5-5", Usage(100_001, 0, 0, 0)), 5 * 0.0100001)
+        self.assertEqual(price("claude-haiku-5-5-20251001"), price("claude-haiku-5-5"))
+        self.assertIsNone(price("claude-haiku-5-5-turbo"), "another model, not a snapshot")
         self.assertAlmostEqual(cost_usd("openai/gpt-6-luna", Usage(1_000_000, 0, 0, 1_000_000)), 0.6)
         self.assertAlmostEqual(cost_usd("mine", Usage(10**6, 10**6, 10**6, 10**6), {"mine": [1, 2, 3, 4]}), 10)
 

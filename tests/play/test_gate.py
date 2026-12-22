@@ -1,13 +1,14 @@
 """Every rule of the submission gate, with a fake platform and a fake clock."""
 
 import asyncio
+import base64
 import tempfile
 import unittest
 from pathlib import Path
 
 from ctfsolve.play.bus import Bus
 from ctfsolve.play.db import DB
-from ctfsolve.play.gate import Gate
+from ctfsolve.play.gate import Gate, has_evidence
 from ctfsolve.play.types import Chal, Status, Submit, SubmitResult
 
 FLAG = "lactf{r3covered_text}"
@@ -23,7 +24,7 @@ class FakePlatform:
         self.solved = False          # or an exception to raise
         self.solved_checks = 0
         self.connects = 0
-        self.used = None             # attempts according to the platform
+        self.used = 0                # attempts according to the platform, None if it does not say, or an exception
 
     async def submit(self, cid, flag):
         self.sent.append((cid, flag))
@@ -43,6 +44,8 @@ class FakePlatform:
         self.connects += 1
 
     async def attempts(self, cid):
+        if isinstance(self.used, BaseException):
+            raise self.used
         return self.used
 
 
@@ -105,6 +108,7 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.run_cmd("cat x", "other{abcdef} lactf{fake_flag}")
         await self.assert_blocked("format", "other{abcdef}")
         await self.assert_blocked("placeholder", "lactf{fake_flag}")
+        await self.assert_blocked("placeholder", "prefix{you_really_solved_it}")
         await self.assert_blocked("no_evidence")
         await self.assert_blocked("invalid", "  ")
 
@@ -129,6 +133,37 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.run_cmd("printf 'ered_text}' > /tmp/b", "")
         self.run_cmd("cat /tmp/a /tmp/b", FLAG)
         await self.assert_blocked("no_evidence")
+
+    async def test_flag_typed_by_a_command_that_is_still_running(self):
+        path = self.dir / "slow.txt"
+        self.db.start_run("1", 1, 1, f"echo '{FLAG}' > /tmp/x; sleep 60", path)
+        self.run_cmd("cat /tmp/x", FLAG)
+        await self.assert_blocked("no_evidence")
+
+    async def test_flag_typed_by_a_command_that_started_later(self):
+        out = self.dir / "early.txt"
+        self.db.start_run("1", 1, 1, "sleep 5; cat /tmp/x", out)
+        self.db.start_run("1", 2, 1, f"echo '{FLAG}' > /tmp/x; sleep 60", self.dir / "slow.txt")
+        out.write_text(FLAG)
+        self.db.end_run("1", 1, 0)
+        await self.assert_blocked("no_evidence")
+
+    async def test_encoded_guess_is_typed_but_copied_ciphertext_is_not(self):
+        for name, coded in (("base64", base64.b64encode(FLAG.encode()).decode()), ("hex", FLAG.encode().hex())):
+            with self.subTest(name):
+                self.run_cmd(f"echo {coded} | decode", FLAG)
+                await self.assert_blocked("no_evidence")
+                self.run_cmd("cat cipher.txt", coded, cid="2")
+                self.run_cmd(f"echo {coded} | decode", FLAG, cid="2")
+                self.assertTrue(has_evidence(self.db.runs("2"), FLAG))
+
+    async def test_source_fragment_found_by_triage_is_not_sent(self):
+        fragment = 'lactf{" + secret("x") + "}'
+        path = self.dir / "triage.txt"
+        path.write_text(f"FLAG\tapp.py\t{fragment}\n")
+        self.db.add_run("1", 1, 0, "triage", 0, path)
+        await self.assert_blocked("no_evidence", fragment)
+        self.assertEqual(self.db.submission("1", fragment)["status"], "unproven")
 
     async def test_a_crib_is_not_the_whole_flag(self):
         self.run_cmd("python3 xor.py --crib 'lactf{' --guess text", FLAG)
@@ -218,7 +253,7 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.run_cmd("y", "lactf{another_one}")
         self.assertEqual((await self.submit("lactf{another_one}")).status, "already_solved")
         self.assertEqual(self.platform.sent, [])
-        self.assertEqual(self.solves, [("1", FLAG, "haiku")])
+        self.assertEqual(self.solves, [("1", "", "")])
 
     async def test_crash_after_send_checks_solved_before_resending(self):
         await self.crash_during_send()
@@ -299,14 +334,34 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.platform.answers = [Submit.ALREADY]
         self.assertEqual((await self.submit()).status, "already_solved")
         self.assertEqual([e.data["by"] for e in self.events if e.kind == "solved"], [""])
+        self.assertEqual(self.solves, [("1", "", "")])
+
+    async def test_solve_is_credited_to_the_model_that_proved_the_flag(self):
+        await self.submit(source="haiku")
+        self.run_cmd("x", FLAG)
+        self.platform.answers = [Submit.CORRECT]
+        await self.submit(source="sonnet")
+        self.assertEqual(self.db.submission("1", FLAG)["source"], "sonnet")
+
+    async def test_unknown_attempt_count_holds_the_flag(self):
+        self.limit(3, attempts=0)
+        self.run_cmd("x", FLAG)
+        for answer in (None, OSError()):
+            with self.subTest(answer=answer):
+                self.platform.used = answer
+                self.assertEqual((await self.submit()).status, "needs_you")
+                self.assertEqual(self.platform.sent, [])
 
     async def test_unknown_answers_count_as_attempts(self):
         self.limit(3)
         self.run_cmd("x", FLAG)
         self.platform.answers = [Submit.UNKNOWN] * 9
         self.assertEqual((await self.submit()).status, "needs_you")
-        self.assertEqual(len(self.platform.sent), 2)
+        self.assertEqual((await self.submit()).status, "needs_you")
+        self.assertEqual(len(self.platform.sent), 1, "never sent again without the operator")
         self.assertEqual(self.db.submission("1", FLAG)["status"], "unknown")
+        self.platform.answers = [Submit.CORRECT]
+        self.assertEqual((await self.submit(manual=True)).status, "correct")
 
     # platform states -------------------------------------------------------------------
     async def test_rate_limit_backs_off_and_is_not_wrong(self):

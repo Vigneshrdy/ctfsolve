@@ -7,22 +7,27 @@ handoff note instead, so the note is written from a cached prefix and works the 
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import stat
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from . import prompts
 from .backends import Done, Failed, RateLimited, Session, Turn
+from .box import MIN_FREE
 from .bus import Bus
 from .config import PlayConfig, Stage
 from .db import DB
 from .mcp import ToolServer
-from .prices import cost_usd
+from .prices import cost_usd, price
 from .shape import clean, shape
 from .types import Box, Chal
 
@@ -31,6 +36,7 @@ IDLE_TURN_LIMIT = 5
 NOTE_CHARS = 1600               # about 400 tokens
 NOTE_TIMEOUT = 90
 NUDGES = 1
+PART = ".part-"
 LATE_USAGE_WAIT = 60           # for backends that report tokens only once the message is finished
 
 
@@ -65,35 +71,73 @@ def safe_write(work: Path, name: str, data: bytes) -> None:
         os.close(root)
 
 
+def open_plain(path: Path) -> int:
+    """Open a regular file, refusing a link anywhere in its path: one could name any file of this machine."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            fd, old = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd), fd
+            os.close(old)
+        found = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"{path.name} is reached through a link") from None
+        raise
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(found).st_mode):
+        os.close(found)
+        raise ValueError(f"{path.name} is not a regular file")
+    return found
+
+
 def stage_files(chal: Chal, work: Path) -> None:
-    """Copy attachments to /work: all of them at first, later only new ones. What the solver changed stays."""
+    """Copy attachments to /work: all of them at first, later only new ones. What the solver changed stays. A file
+    appears under its name only when it is complete."""
     for src in chal.files:
-        if src.resolve() != src:            # a link in the download folder could name any file of this machine
-            raise ValueError(f"attachment {src.name} is reached through a link")
+        os.close(open_plain(src))
     listing = work.with_name(work.name + ".files")      # next to /work, where the container cannot write
     done = json.loads(listing.read_text()) if work.exists() and listing.exists() else []
     work.mkdir(parents=True, exist_ok=True, mode=0o755)
     root = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        for name in os.listdir(root):
+            if name.startswith(PART):           # left by an interrupted copy
+                with suppress(OSError):
+                    os.unlink(name, dir_fd=root)
         for src in chal.files:
-            st = src.stat()
-            key = [str(src), st.st_size, st.st_mtime_ns]
-            if key in done:
-                continue
-            n, name = 0, src.name
-            while True:
-                try:
-                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755, dir_fd=root)
-                    break
-                except FileExistsError:
-                    n += 1
-                    name = f"{n}_{src.name}"
-            with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
-                shutil.copyfileobj(f, out, 1 << 20)
-            done.append(key)
-            listing.write_text(json.dumps(done))
+            with os.fdopen(open_plain(src), "rb") as f:
+                st = os.fstat(f.fileno())
+                key = [str(src), st.st_size, st.st_mtime_ns]
+                if key not in done:
+                    _copy(f, src.name, root)
+                    done.append(key)
+                    tmp = listing.with_name(listing.name + ".tmp")
+                    tmp.write_text(json.dumps(done))
+                    os.replace(tmp, listing)
     finally:
         os.close(root)
+
+
+def _copy(f, wanted: str, root: int) -> None:
+    part = PART + secrets.token_hex(8)
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755, dir_fd=root)
+        with os.fdopen(fd, "wb") as out:
+            while data := f.read(1 << 20):
+                if shutil.disk_usage(root).free < MIN_FREE:     # asked again for each piece: other copies run too
+                    raise OSError(errno.ENOSPC, "the disk is almost full")
+                out.write(data)
+        n, name = 0, wanted
+        while True:
+            try:
+                return os.link(part, name, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
+            except FileExistsError:
+                n += 1
+                name = f"{n}_{wanted}"
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(part, dir_fd=root)
 
 
 class Tools:
@@ -112,7 +156,7 @@ class Tools:
                          for r in db.runs(chal.id) if Path(r["evidence"]).exists()}
         self._news = False
         self._idle = 0
-        self._number = asyncio.Lock()
+        self._last_word = False     # the one submission after a cap was used
 
     def end(self, reason: str) -> None:
         self.stop_reason = self.stop_reason or reason
@@ -130,6 +174,10 @@ class Tools:
         if self.solved.is_set():
             return "Solved. Stop."
         if name == "submit":
+            # The last command before a cap often printed the flag, so one submission is still allowed.
+            if self.needs_you or self._last_word:
+                return prompts.HANDOFF
+            self._last_word = bool(self.stop_reason)
             return await self._submit(str(args.get("flag", "")))
         if name != "run":
             return "unknown tool"
@@ -151,8 +199,16 @@ class Tools:
         except (TypeError, ValueError):
             seconds = lim.run_timeout
         self.bus.emit("chal", self.chal.id, action=clean(cmd).replace("\n", " ")[:80])
+        n = self.db.next_run(self.chal.id)
+        path = self.evidence / f"{n}.txt"
+        self.db.start_run(self.chal.id, n, self.stage_no, cmd, path)
         res = await self.box.exec(cmd, seconds)
-        n = await self._record(cmd, res.exit_code, res.output)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(res.output)
+        self.db.end_run(self.chal.id, n, res.exit_code)
+        with suppress(OSError):             # the container replaced /work/out; it only loses its own copy
+            safe_write(self.box.work, f"{n}.txt", res.output)
         digest = hashlib.sha256(res.output).digest()
         if res.output and digest not in self._outputs:
             self._outputs.add(digest)
@@ -165,20 +221,6 @@ class Tools:
         elif res.exit_code:
             text += f"\n[exit {res.exit_code}]"
         return text
-
-    async def _record(self, cmd: str, code: int, output: bytes) -> int:
-        async with self._number:            # parallel runs must not share a number
-            n = self.db.next_run(self.chal.id)
-            path = self.evidence / f"{n}.txt"
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(output)
-            self.db.add_run(self.chal.id, n, self.stage_no, cmd, code, path)
-        try:
-            safe_write(self.box.work, f"{n}.txt", output)
-        except OSError:                     # the container replaced /work/out; it only loses its own copy
-            pass
-        return n
 
     async def _submit(self, flag: str) -> str:
         res = await self.gate.submit(self.chal.id, flag, source=self.source)
@@ -203,6 +245,7 @@ class StageRun:
         self.turns, self.cost = used        # already spent on this attempt before an interruption
         self.total_turns = sum(r["turns"] for r in db.usage(chal.id))
         self.unreported = False             # requests were made whose tokens we have not been told
+        self.ref = secrets.token_hex(8)
         self.last_text = ""
 
     async def hint(self, text: str) -> bool:
@@ -235,15 +278,18 @@ class StageRun:
             await self.server.unregister(key)
             session, self.session = self.session, None
             await session.close()
-            if self.unreported:             # keep the global budget honest: assume the rest of the stage was spent
-                self.db.put("unreported_usd", self.db.get("unreported_usd", 0.0)
-                            + max(0.0, self.stage.budget_usd - self.cost))
+            self.db.settle(self.ref)
+
+    def _owe(self, on: bool) -> None:
+        """Keep the global budget honest, even after a crash: until told, assume the rest of the stage gets spent."""
+        self.unreported = on
+        self.db.reserve(self.ref, max(0.0, self.stage.budget_usd - self.cost) if on else 0)
 
     async def _talk(self, first_message: str) -> StageResult:
-        self.unreported = getattr(self.session, "late_usage", False)
+        self._owe(getattr(self.session, "late_usage", False))
         await self.session.start(first_message)
         nudges = NUDGES
-        asked_at = None                     # when the handoff note was requested
+        asked_at, last_turn = None, 0       # when the handoff note was requested, and how long it may take
         events = self.session.events().__aiter__()
         while True:
             left = None if asked_at is None else max(0.1, asked_at + NOTE_TIMEOUT - time.monotonic())
@@ -256,8 +302,8 @@ class StageRun:
             if isinstance(ev, Turn):
                 self._account(ev)
                 if self.tools.stop_reason and asked_at is None:
-                    asked_at = time.monotonic()
-                if self.turns >= self.stage.max_turns + 2:
+                    asked_at, last_turn = time.monotonic(), self.turns + 2
+                if asked_at and self.turns >= last_turn:
                     return self._failed()
             elif isinstance(ev, Done):
                 if self.tools.solved.is_set():
@@ -272,7 +318,7 @@ class StageRun:
                     self.tools.end("gave up")
                     return self._failed()
                 nudges -= 1
-                self.unreported = getattr(self.session, "late_usage", False)
+                self._owe(getattr(self.session, "late_usage", False))
                 await self.session.send(prompts.NUDGE)
             elif isinstance(ev, RateLimited):
                 return StageResult("limited", self.note(), ev.text or "usage limit", ev.resets_at)
@@ -291,10 +337,14 @@ class StageRun:
         u, s = t.usage, self.stage
         self.turns += 1
         self.total_turns += 1
-        if getattr(self.session, "late_usage", False):
-            self.unreported = u.total == 0
-        cost = cost_usd(t.model, u, self.tools.cfg.prices)
+        cost = cost_usd(t.model, u, self.tools.cfg.prices, s.model)
         self.cost += cost
+        if getattr(self.session, "late_usage", False):
+            self._owe(u.total == 0)
+        if price(t.model, self.tools.cfg.prices) is None:
+            self.tools.needs_you = (f"the CLI used {clean(t.model)[:60]}, which has no price; add it to [prices] in "
+                                    "config.toml and press r")
+            self.tools.end("model without a price")
         self.db.add_usage(self.chal.id, self.stage_no, s.backend, t.model, turns=1, input=u.input,
                           cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
         self.bus.emit("usage", self.chal.id, model=t.model, stage=self.stage_no, input=u.input,

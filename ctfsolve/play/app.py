@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import hashlib
 import logging
 import os
 import re
+import secrets
 import signal
 import sys
 import time
@@ -18,12 +20,14 @@ from urllib.parse import urlsplit
 from . import backends
 from .box import DockerBox, cleanup, parse_services
 from .bus import Bus, Event
-from .config import ConfigError, PlayConfig, load
+from .config import ConfigError, Machine, PlayConfig, load
 from .control import ConnectError, ConnectInfo
 from .engine import Engine
 from .gate import Gate
 from .platform import CTFPlatform
+from .remote import RemoteMachine, WorkerNode, worker_key
 from .shape import clean
+from .web import WebDashboard
 from .windows import Windows
 
 
@@ -44,6 +48,13 @@ def add_parser(sub) -> None:
     p.add_argument("--min-points", type=int)
     p.add_argument("--max-points", type=int)
     p.add_argument("--stages", type=int, help="use only the first N stages")
+    p.add_argument("--web", metavar="IP:PORT", help="phone dashboard on a loopback or tailnet address")
+    p.add_argument("--web-public", action="store_true", help="allow --web on any other address (use a TLS proxy)")
+    w = sub.add_parser("worker", help="lend this machine's Docker and CLI login to an orchestrator on the tailnet")
+    w.add_argument("--bind", required=True, metavar="IP:PORT", help="this machine's tailnet address")
+    w.add_argument("--concurrency", type=int, default=3)
+    w.add_argument("--state", type=Path, default=Path("runs/worker"))
+    w.add_argument("--local-lab", action="store_true", help="allow private addresses as challenge services")
 
 
 def configure(args) -> PlayConfig:
@@ -68,32 +79,76 @@ def event_folder(url: str) -> Path:
 
 
 def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
-          windows: bool) -> Engine:
+          windows: bool, web: str | None = None, web_public: bool = False) -> Engine:
     root = (out or event_folder(info.url)).resolve()
     bus = Bus()
     platform = CTFPlatform(info.url, token=info.token, username=info.username, password=info.password, bus=bus,
-                           filters=cfg.filters, local_lab=cfg.options.local_lab)
+                           filters=cfg.filters)
     holder: dict[str, Windows] = {}
 
     def make_box(chal, work, services):
         return DockerBox(chal.id, work, services, chal.category, run_id=engine.run_id)
 
+    def make_remote(engine: Engine, m: Machine) -> RemoteMachine:
+        return RemoteMachine(m, key, db=engine.db, bus=bus, gate=engine.gate, state=engine.state, platform_url=info.url)
+
+    try:
+        key = worker_key() if cfg.machines else ""
+    except ValueError as e:
+        raise ConfigError(str(e)) from None
     engine = Engine(
         root, cfg, platform, bus=bus, resume=resume, config_path=config_path, cleanup=cleanup, make_gate=Gate,
         make_box=make_box,
         make_session=lambda stage, system, url: backends.SESSIONS[stage.backend](stage, system, url),
         parse_services=lambda c: parse_services(c, platform_url=info.url, also=platform.base_url,
                                                 local_lab=cfg.options.local_lab),
-        attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None)
+        attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None, make_remote=make_remote)
     if windows:
         holder["w"] = Windows(engine.state / "live", engine.run_id, bus)
-        stop = engine.stop
+    dash = None
+    if web:
+        web_key = engine.state / "web.key"
+        if not web_key.exists():
+            backends.write_private(web_key, secrets.token_urlsafe(24))
+        dash = WebDashboard(engine, web, key=web_key.read_text().strip(), public=web_public)
+    start, stop = engine.start, engine.stop
 
-        async def stop_all() -> None:
-            await stop()
+    async def start_all() -> None:
+        await start()
+        if dash:
+            bus.emit("notice", level="info", text=f"dashboard: {await dash.start()} (key: {web_key})")
+
+    async def stop_all() -> None:
+        if dash:
+            await dash.stop()
+        await stop()
+        if windows:
             holder["w"].stop()
-        engine.stop = stop_all
+    engine.start, engine.stop = start_all, stop_all
     return engine
+
+
+async def worker(args) -> int:
+    """`ctfsolve worker`: run stages for an orchestrator until interrupted."""
+    state = args.state.resolve()
+    run_id = "worker-" + hashlib.sha256(str(state).encode()).hexdigest()[:12]
+    node = WorkerNode(
+        args.bind, worker_key(), concurrency=args.concurrency, state_dir=state,
+        make_box=lambda chal, work, services: DockerBox(chal.id, work, services, chal.category, run_id=run_id),
+        make_session=lambda stage, system, url: backends.SESSIONS[stage.backend](stage, system, url),
+        parse_services=partial(parse_services, local_lab=args.local_lab))
+    await cleanup(run_id)
+    done = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(sig, done.set)
+    await node.serve()
+    print(f"worker listening on {args.bind}, {args.concurrency} at once", flush=True)
+    try:
+        await done.wait()
+    finally:
+        await node.stop()
+        await cleanup(run_id)
+    return 0
 
 
 def log_line(engine: Engine, ev: Event) -> None:
@@ -168,6 +223,12 @@ async def headless(engine: Engine, until_done: bool) -> int:
 
 def main(args) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    if args.cmd == "worker":
+        try:
+            return asyncio.run(worker(args))
+        except (ValueError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     try:
         cfg = configure(args)
     except ConfigError as e:
@@ -176,7 +237,8 @@ def main(args) -> int:
     password = os.environ.get("CTF_PASSWORD", "") if args.username else ""
     info = ConnectInfo(url=args.url or "", token="" if args.username else os.environ.get("CTF_TOKEN", ""),
                        username=args.username or "", password=password, rules_ok=args.rules_allow_ai)
-    make = partial(build, out=args.out, config_path=args.config, resume=args.resume, windows=not args.headless)
+    make = partial(build, out=args.out, config_path=args.config, resume=args.resume, windows=not args.headless,
+                   web=args.web, web_public=args.web_public)
     if not args.headless:
         from .tui import PlayApp
         PlayApp(lambda i, c: make(i, c), cfg, args.config, info).run()
@@ -193,6 +255,6 @@ def main(args) -> int:
         return 2
     try:
         return asyncio.run(headless(make(info, cfg), args.until_done))
-    except ConnectError as e:
+    except (ConnectError, ConfigError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

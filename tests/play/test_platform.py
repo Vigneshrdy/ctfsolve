@@ -1,5 +1,7 @@
 """CTFPlatform against the mock CTFd: the nine listed library problems, secrets, path safety, single submission."""
 
+import argparse
+import contextlib
 import inspect
 import io
 import logging
@@ -11,6 +13,7 @@ from unittest import mock
 
 from ctfbridge.exceptions import ChallengesUnavailableError, RateLimitError, SubmissionError
 
+from ctfsolve.play import app
 from ctfsolve.play import platform as platform_mod
 from ctfsolve.play.bus import Bus
 from ctfsolve.play.config import Filters
@@ -50,6 +53,12 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((index["Open"].dir / "README.md").is_file())
 
     async def test_problem_2_cookie_login_is_not_offered(self):
+        ap = argparse.ArgumentParser(exit_on_error=False)
+        app.add_parser(ap.add_subparsers())
+        ap.parse_args(["play", "--username", "x"])
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises((SystemExit, argparse.ArgumentError)) as e:
+            ap.parse_args(["play", "--cookie", "x"])
+        self.assertIn("--cookie", err.getvalue() + str(e.exception))
         self.assertNotIn("cookie", inspect.signature(CTFPlatform).parameters)
 
     async def test_problem_3_existing_folders_stay_in_the_index(self):
@@ -358,7 +367,8 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         cid = self.ctfd.add_challenge("A", files={"moved.bin": b""})
         self.ctfd.redirects = {next(iter(self.ctfd.blobs)): f"{other.url}{moved}?token=s3"}
         self.ctfd.add_file_url(cid, f"{other.url}{direct}?token=s3")
-        chal, = await (await self.platform(**self.login(), local_lab=True)).download(self.dest)
+        with mock.patch.object(platform_mod, "public_address", lambda host, lab: "127.0.0.1"):
+            chal, = await (await self.platform(**self.login())).download(self.dest)
         self.assertEqual([f.read_bytes() for f in chal.files], [b"moved", b"direct"])
         self.assertEqual(len(other.requests), 2)
         for _, _, headers in other.requests:
@@ -410,6 +420,25 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         index = await (await self.platform()).download(self.dest)
         self.assertEqual(len({c.dir for c in index}), 3)
         self.assertEqual([c.files[0].read_bytes() for c in index], [b"1", b"2", b"3"])
+
+    async def test_folder_keeps_its_challenge_across_restarts(self):
+        first = self.ctfd.add_challenge("Same", files={"f": b"1"})
+        await (await self.platform()).download(self.dest)
+        del self.ctfd.challenges[first]                 # solved or hidden: no longer listed
+        self.ctfd.add_challenge("Same", files={"f": b"2"})
+        for _ in range(2):
+            chal, = await (await self.platform()).download(self.dest)
+            self.assertEqual(chal.files[0].read_bytes(), b"2")
+        self.assertEqual(len(list(self.dest.glob("*/*/files/f"))), 2)
+
+    async def test_oversized_cached_attachment_is_not_adopted(self):
+        self.ctfd.add_challenge("A", files={"f": b"1"})
+        chal, = await (await self.platform()).download(self.dest)
+        chal.files[0].write_bytes(b"x" * 5000)
+        p = await self.platform()
+        p.max_file = 1000
+        chal, = await p.download(self.dest)
+        self.assertEqual(chal.files[0].read_bytes(), b"1")
 
     async def test_attachment_size_is_bounded(self):
         self.ctfd.add_challenge("A", files={"big": b"x" * 5000, "small": b"y"})

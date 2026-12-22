@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .types import Chal, Status
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS submission(
   status TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', ts REAL NOT NULL, UNIQUE(chal_id, flag_sha));
 CREATE TABLE IF NOT EXISTS run(
   id INTEGER PRIMARY KEY, chal_id TEXT NOT NULL, n INTEGER NOT NULL, stage INTEGER NOT NULL,
-  cmd TEXT NOT NULL, exit_code INTEGER, evidence TEXT NOT NULL, ts REAL NOT NULL);
+  cmd TEXT NOT NULL, exit_code INTEGER, evidence TEXT NOT NULL, ts REAL NOT NULL, seen INTEGER);
 CREATE INDEX IF NOT EXISTS run_chal ON run(chal_id, n);
 CREATE TABLE IF NOT EXISTS usage(
   id INTEGER PRIMARY KEY, chal_id TEXT NOT NULL, stage INTEGER NOT NULL, backend TEXT NOT NULL,
@@ -57,9 +58,23 @@ class DB:
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
+        if "seen" not in {r["name"] for r in self.con.execute("PRAGMA table_info(run)")}:
+            self.con.execute("ALTER TABLE run ADD COLUMN seen INTEGER")
+            self.con.execute("UPDATE run SET seen=n")
 
     def close(self) -> None:
         self.con.close()
+
+    @contextmanager
+    def atomic(self):
+        """All writes inside survive a crash together, or none does. Do not await or nest inside."""
+        self.con.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.con.execute("ROLLBACK")
+            raise
+        self.con.execute("COMMIT")
 
     # challenges -------------------------------------------------------------
     def put_chal(self, c: Chal) -> bool:
@@ -110,10 +125,20 @@ class DB:
     def next_run(self, cid: str) -> int:
         return self.con.execute("SELECT COALESCE(MAX(n),0)+1 FROM run WHERE chal_id=?", (cid,)).fetchone()[0]
 
+    def start_run(self, cid: str, n: int, stage: int, cmd: str, evidence: Path) -> None:
+        """Before the command starts: what it types must be known to every command that runs beside it. `evidence` is
+        where the host-only copy of the full output will be (never inside /work, which the container can write)."""
+        self.con.execute("INSERT INTO run(chal_id,n,stage,cmd,evidence,ts) VALUES(?,?,?,?,?,?)",
+                         (cid, n, stage, cmd, str(evidence), time.time()))
+
+    def end_run(self, cid: str, n: int, exit_code: int | None, seen: int | None = None) -> None:
+        """`seen` is the newest command that had started by now, so that could have influenced this output."""
+        self.con.execute("UPDATE run SET exit_code=?, seen=COALESCE(?, (SELECT MAX(n) FROM run WHERE chal_id=?)) "
+                         "WHERE chal_id=? AND n=?", (exit_code, seen, cid, cid, n))
+
     def add_run(self, cid: str, n: int, stage: int, cmd: str, exit_code: int | None, evidence: Path) -> None:
-        """`evidence` is the host-only copy of the full output (never inside /work, which the container can write)."""
-        self.con.execute("INSERT INTO run(chal_id,n,stage,cmd,exit_code,evidence,ts) VALUES(?,?,?,?,?,?,?)",
-                         (cid, n, stage, cmd, exit_code, str(evidence), time.time()))
+        self.start_run(cid, n, stage, cmd, evidence)
+        self.end_run(cid, n, exit_code)
 
     def runs(self, cid: str) -> list[sqlite3.Row]:
         return self.con.execute("SELECT * FROM run WHERE chal_id=? ORDER BY n", (cid,)).fetchall()
@@ -126,7 +151,8 @@ class DB:
     def put_submission(self, cid: str, flag: str, status: str, source: str = "") -> None:
         self.con.execute(
             "INSERT INTO submission(chal_id,flag,flag_sha,status,source,ts) VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(chal_id,flag_sha) DO UPDATE SET status=excluded.status, ts=excluded.ts",
+            "ON CONFLICT(chal_id,flag_sha) DO UPDATE SET status=excluded.status, ts=excluded.ts,"
+            " source=CASE WHEN excluded.source='' THEN source ELSE excluded.source END",
             (cid, flag, sha(flag), status, source, time.time()))
 
     def submissions(self, cid: str) -> list[sqlite3.Row]:
@@ -146,6 +172,18 @@ class DB:
             "SELECT chal_id,stage,backend,model,SUM(turns) turns,SUM(input) input,SUM(cache_write) cache_write,"
             f"SUM(cache_read) cache_read,SUM(output) output,SUM(cost) cost FROM usage {where} "
             "GROUP BY chal_id,stage,backend,model ORDER BY chal_id,stage", args).fetchall()
+
+    def reserve(self, key: str, usd: float) -> None:
+        """Money that a running session may have spent without having reported it; 0 once it has."""
+        held = self.get("reserved", {})
+        held.pop(key, None)
+        self.put("reserved", held | ({key: usd} if usd > 0 else {}))
+
+    def settle(self, key: str) -> None:
+        """The session is gone and never reported: count its reservation as spent."""
+        with self.atomic():
+            self.put("unreported_usd", self.get("unreported_usd", 0.0) + self.get("reserved", {}).get(key, 0.0))
+            self.reserve(key, 0)
 
     # run-wide values --------------------------------------------------------------
     def get(self, key: str, default=None):

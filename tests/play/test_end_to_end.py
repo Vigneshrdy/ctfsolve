@@ -17,7 +17,7 @@ from ctfsolve.play.control import ConnectInfo
 
 from .fakes import FakeSession
 from .mock_ctfd import MockCTFd
-from .test_box import image_ok
+from .test_box import PROBE, Listener, docker, host_addresses, image_ok
 
 PLAIN, HIDDEN = "ctf{pl41n_in_the_file}", "ctf{x0r_with_0x2a_was_enough}"
 FORMAT = "Flag format: ctf{...}"
@@ -28,18 +28,35 @@ DECODE = "python3 -c \"print(bytes(b ^ 42 for b in open('/work/secret.bin', 'rb'
 class EndToEndTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.ctfd = self.enterContext(MockCTFd())
+        # On the bridge's address, so containers with an outside network can reach the platform.
+        self.ctfd = self.enterContext(MockCTFd(host=docker("network", "inspect", "bridge", "-f",
+                                                          "{{(index .IPAM.Config 0).Gateway}}")))
+        host, port = self.ctfd.url.removeprefix("http://").split(":")
+        others = [a for a in host_addresses() if ":" not in a and not a.startswith("127.") and a != host]
+        if not others:
+            self.skipTest("needs a second address for the challenge service")
+        address = others[0]
+        service = Listener(b"hello")
+        self.addCleanup(service.server_close)
+        self.addCleanup(service.shutdown)
+        # Platform and service share this machine here, which is refused otherwise (see test_box).
+        self.enterContext(mock.patch.object(box, "_is_this_machine", lambda ip: False))
         self.plain = str(self.ctfd.add_challenge("Plain", description=FORMAT, flag=PLAIN,
                                                  files={"note.txt": f"well done: {PLAIN}\n".encode()}))
         self.hidden = str(self.ctfd.add_challenge("Hidden", description=FORMAT, flag=HIDDEN, value=200,
+                                                  connection_info=f"nc {address} {service.port}",
                                                   files={"secret.bin": bytes(b ^ 42 for b in HIDDEN.encode())}))
         self.hard = str(self.ctfd.add_challenge("Hard", description=FORMAT, flag="ctf{never_found}", value=300))
         self.info = ConnectInfo(self.ctfd.url, token=self.ctfd.token, rules_ok=True)
         self.cfg = PlayConfig()
+        self.cfg.options.local_lab = True          # the service has a private address
         self.cfg.stages = [Stage("claude", "claude-haiku-5-5", "", 6, 0.05)]
         self.sessions = []
         self.enterContext(mock.patch.dict(backends.SESSIONS, claude=self.session))
-        self.reach = f"curl -s -m 3 {self.ctfd.url}/api/v1/challenges; echo code=$?"
+        self.control = []
+        self.connect = f"import socket; s = socket.socket(); s.settimeout(3); print('errno', s.connect_ex(('{host}', {port})))"
+        self.reach = f'python3 -c "{self.connect}"'
+        self.ask = f"python3 - svc-{address.replace('.', '-')} {service.port} <<'EOF'\n{PROBE}\nEOF"
 
     def session(self, stage, system, url):
         session = FakeSession(stage, system, url, [])
@@ -48,7 +65,9 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         async def scripted(message):
             if "Hidden" in message:
                 session.script = [("submit", "ctf{invented_by_the_model}"), ("run", self.reach), ("run", DECODE),
-                                  ("submit", HIDDEN)]
+                                  ("run", self.ask), ("submit", HIDDEN)]
+                self.control.append(await asyncio.to_thread(
+                    docker, "exec", f"{self.engine.boxes[self.hidden].name}-fwd0", "python3", "-c", self.connect))
             await start(message)
         session.start = scripted
         self.sessions.append(session)
@@ -77,8 +96,11 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await engine.stop()
         replies = [m for s in self.sessions for m in s.messages]
-        self.assertTrue(any("code=" in m for m in replies))
-        self.assertFalse(any("code=0" in m for m in replies), "the platform is out of reach for the solver")
+        self.assertEqual(self.control, ["errno 0"], "the forwarder itself can reach the platform")
+        self.assertTrue(any(m.startswith("GOT hello") for m in replies), "the solver reaches its service")
+        tried = [m for m in replies if m.startswith("errno")]
+        self.assertEqual(len(tried), 1)
+        self.assertRegex(tried[0], "^errno [1-9]", "the platform is out of reach for the solver")
         flags = self.root / "event" / "flags.json"
         self.assertEqual(stat.S_IMODE(flags.stat().st_mode), 0o600)
         self.assertEqual({e["flag"] for e in json.loads(flags.read_text())}, {PLAIN, HIDDEN})

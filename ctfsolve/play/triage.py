@@ -297,7 +297,7 @@ def _candidates(records: list[list[str]], chal: Chal, pattern: re.Pattern) -> li
         text for kind, _, text in records
         if kind == "FLAG" and pattern.fullmatch(text) and not flags.is_placeholder(text)
         and text not in chal.description                            # an example, not a finding
-        and not re.search(r'["`()\\;]', text)                       # source code; a wrong guess costs an attempt
+        and not flags.CODE.search(text)                             # a wrong guess costs an attempt
         and (not generic or flags.looks_like_flag_prefix(text))))   # without a known format, body{color:red} matches too
 
 

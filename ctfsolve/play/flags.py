@@ -32,6 +32,8 @@ _NOT_HEX = re.compile(rb"\\x|0x|[^0-9a-fA-F]")
 _ROT13 = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
                        "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
 
+CODE = re.compile(r'["`()\\;]')         # in a string found in a file: more likely source code than a flag
+
 
 def body_of(flag: str) -> str:
     """Text inside the braces; the whole flag if it has none."""
@@ -42,6 +44,8 @@ def body_of(flag: str) -> str:
 def is_placeholder(flag: str) -> bool:
     body = body_of(flag)
     if "{" in flag and _JUNK_BODY.fullmatch(body):
+        return True
+    if re.match(r"(flag_?)?(prefix|format)\{", flag, re.I):      # "prefix{...}" describes a format, it is not one
         return True
     if len(body) > 100:
         return False

@@ -6,7 +6,9 @@ On a subscription these are equivalents for comparing runs, not charges. Claude 
 
 from __future__ import annotations
 
-# model prefix: (input, cache write, cache read, output)
+import re
+
+# model: (input, cache write, cache read, output)
 PRICES = {
     "claude-haiku-5-5": (0.10, 0.20, 0.01, 0.50),
     "claude-sonnet-5-6": (2.0, 4.0, 0.10, 10.0),
@@ -32,15 +34,13 @@ def price(model: str, extra: dict | None = None) -> tuple | None:
     name = model.rpartition("/")[2]
     if extra and (model in extra or name in extra):
         return tuple(extra.get(model) or extra[name])
-    return next((v for p, v in PRICES.items() if name.startswith(p)), None)
+    return PRICES.get(re.sub(r"-(\d{8}|\d{4}-\d\d-\d\d)$", "", name))         # a dated snapshot costs the same
 
 
-def cost_usd(model: str, u, extra: dict | None = None) -> float:
-    """`u` has input, cache_write, cache_read, output. The config check refuses stages without a known price."""
-    p = price(model, extra)
-    if p is None:
-        return 0.0
-    i, w, r, o = p
+def cost_usd(model: str, u, extra: dict | None = None, configured: str = "") -> float:
+    """`u` has input, cache_write, cache_read, output. A CLI may report another model than the configured one; if that
+    has no price, the configured one's is used. The config check refuses stages without a price."""
+    i, w, r, o = price(model, extra) or price(configured, extra)
     usd = (u.input * i + u.cache_write * w + u.cache_read * r + u.output * o) / 1e6
     if "haiku" in model and u.input + u.cache_write + u.cache_read > HAIKU_LONG:
         usd *= 5

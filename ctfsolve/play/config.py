@@ -55,7 +55,7 @@ class Options:
     writeup_skip: list[str] = field(default_factory=list)   # categories without a writeup
     race: bool = False             # allow the manual race action
     local_lab: bool = False        # permit private addresses as challenge services
-    submit: str = "orchestrator"   # orchestrator | worker
+    submit: str = "orchestrator"   # the only supported place: one gate, one record of what was sent
 
 
 @dataclass
@@ -103,12 +103,17 @@ class PlayConfig:
                                   "add it to [prices] in config.toml")
             if "haiku" in s.model and s.max_context >= 100_000:
                 raise ConfigError(f"stage {i}: keep Haiku prompts under 100000 tokens")
-        if not 1 <= self.limits.concurrency <= 64:
+        names = [m.name for m in self.machines]
+        if "" in names or len(set(names)) != len(names):
+            raise ConfigError("every machine needs its own name")
+        if any(not 1 <= m.concurrency <= 64 for m in self.machines):
+            raise ConfigError("a machine's concurrency must be 1..64")
+        if not (0 if self.machines else 1) <= self.limits.concurrency <= 64:      # 0: only the machines work
             raise ConfigError("concurrency must be 1..64")
+        if self.options.submit != "orchestrator":
+            raise ConfigError('options.submit = "worker" is not supported: only the orchestrator submits flags')
         if self.limits.poll_seconds < 5:
             raise ConfigError("poll_seconds must be at least 5")
-        if self.options.submit not in ("orchestrator", "worker"):
-            raise ConfigError("options.submit must be orchestrator or worker")
         return self
 
 

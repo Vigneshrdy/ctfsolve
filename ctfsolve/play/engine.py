@@ -33,6 +33,7 @@ ERROR_LIMIT = 3                 # backend errors on one challenge before it is p
 IDLE_BOXES = 12                 # containers kept between stages; older ones are stopped (their /work stays)
 ERROR_WAIT = 5                  # seconds before retrying, times the number of errors so far
 LIMIT_WAIT = (60, 120, 300, 600, 900)
+HEALTH_EVERY = 30               # seconds between checks of the worker machines
 RECOVER_AFTER = 600             # seconds without a limit before concurrency grows again
 OPEN = (Status.NEW.value, Status.QUEUED.value, Status.TRIAGE.value, Status.SOLVING.value, Status.WAITING.value)
 
@@ -48,6 +49,24 @@ class Active:
     stage: int
     runs: list[StageRun] = field(default_factory=list)
     racer: asyncio.Task | None = None
+    services: list[Service] | None = None       # what its sessions may reach
+
+
+@dataclass
+class Host:
+    """A machine that runs sessions with its own login: this one (name ""), or a worker on the tailnet."""
+    name: str
+    cap: int
+    remote: object = None           # remote.RemoteMachine
+    slots: int = 0
+    down: bool = False
+    why: str | None = None          # last reason not to use it; None before the first check
+    limited_until: float = 0.0
+    limit_hits: int = 0
+    last_limit: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.slots, self.down = self.cap, self.remote is not None      # a worker is used once it answered
 
 
 def folder(cid: str) -> str:
@@ -73,7 +92,8 @@ class Engine:
                  make_session: Callable[[Stage, str, str], Session],
                  parse_services: Callable[[Chal], tuple[list[Service], list[str]]],
                  make_gate: Callable, cleanup: Callable | None = None, config_path: Path | None = None,
-                 resume: bool = False, bus: Bus | None = None, attach: Callable | None = None):
+                 resume: bool = False, bus: Bus | None = None, attach: Callable | None = None,
+                 make_remote: Callable | None = None):
         self.root = Path(root)
         self.state = self.root / ".ctfsolve"
         if (self.state / "state.sqlite").exists() and not resume:
@@ -85,7 +105,7 @@ class Engine:
         except OSError:
             self._lock.close()
             raise ConnectError(f"{self.root} is in use by another running ctfsolve") from None
-        self.cfg, self.platform, self.config_path = cfg, platform, config_path
+        self.cfg, self.platform, self.config_path, self._resume = cfg, platform, config_path, resume
         self.bus = bus or Bus()
         self.db = DB(self.state / "state.sqlite")
         self.run_id = self.db.get("run_id") or secrets.token_hex(6)
@@ -104,14 +124,23 @@ class Engine:
         self.ready.set()
         self.wake = asyncio.Event()
         self.idle = asyncio.Event()             # set when nothing is running and nothing can start
-        self.slots = cfg.limits.concurrency
-        self._limited_until = 0.0
-        self._limit_hits = 0
-        self._last_limit = 0.0
+        self.hosts = {"": Host("", cfg.limits.concurrency)}
+        for m in cfg.machines if make_remote else []:
+            self.hosts[m.name] = Host(m.name, m.concurrency, make_remote(self, m))
+        # The machine that holds a challenge's /work. All its stages run there.
+        self.placed: dict[str, str] = {k: v for k, v in self.db.get("placed", {}).items() if v in self.hosts}
         self._errors: dict[str, int] = {}
         self._loops: list[asyncio.Task] = []
         self._budget_noticed = False
         self._stopping = False
+
+    @property
+    def slots(self) -> int:
+        return self.hosts[""].slots
+
+    @slots.setter
+    def slots(self, n: int) -> None:
+        self.hosts[""].slots = n
 
     # lifecycle ----------------------------------------------------------------
     async def start(self) -> None:
@@ -127,28 +156,37 @@ class Engine:
             if self.db.state(c.id)["status"] in (Status.SOLVING.value, Status.TRIAGE.value, Status.QUEUED.value):
                 self.db.set(c.id, status=Status.WAITING if self.db.state(c.id)["stage"] else Status.NEW)
         for c in self.db.chals():               # confirmed just before a crash, never written to flags.json
-            if c.solved and any(s["status"] == "correct" for s in self.db.submissions(c.id)):
+            if any(s["status"] == "correct" for s in self.db.submissions(c.id)):
+                self.db.set(c.id, status=Status.SOLVED)
                 self._record_solve(c.id)
+        for ref in self.db.get("reserved", {}):     # sessions of a killed process, whose cost nobody can tell us now
+            self.db.settle(ref)
         self._loops = [asyncio.create_task(self._main(), name="engine")]
 
     async def _check_owner(self) -> None:
         """Challenge ids and attempts mean nothing for another event or player."""
         try:
-            player = (await self.platform.score()).name
-        except Exception:
-            player = ""
-        for key, value in (("event", self.platform.base_url), ("player", player)):
-            known = self.db.get(key)
-            if known and value and known != value:
-                raise ConnectError(f"{self.root} holds a run for {key} {known!r}, not {value!r}; choose another --out")
-            if value:
+            now = {"event": self.platform.base_url, "account": await self.platform.identity()}
+        except Exception as e:
+            raise ConnectError(f"the platform does not say which account this is ({type(e).__name__})") from None
+        if self._resume and self.db.chals() and not self.db.get("account"):
+            raise ConnectError(f"{self.root} does not say whose run it holds; choose another --out")
+        for key, value in now.items():
+            if self.db.get(key, value) != value:
+                raise ConnectError(f"{self.root} holds a run for {key} {self.db.get(key)!r}, not {value!r}; "
+                                   "choose another --out")
+        with self.db.atomic():
+            for key, value in now.items():
                 self.db.put(key, value)
 
     async def _main(self) -> None:
         try:
             self._intake(await self.platform.download(self.root))
             await self._score()
+            await self._check_machines()
             self._loops.append(asyncio.create_task(self._poll_loop(), name="poll"))
+            if len(self.hosts) > 1:
+                self._loops.append(asyncio.create_task(self._health_loop(), name="health"))
             await self._schedule_loop()
         except asyncio.CancelledError:
             raise
@@ -166,6 +204,7 @@ class Engine:
         await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*(b.stop() for b in self.boxes.values()), return_exceptions=True)
         self.boxes.clear()
+        await asyncio.gather(*(h.remote.close() for h in self.hosts.values() if h.remote), return_exceptions=True)
         self.server.stop()
         await self.platform.close()
         self._lock.close()
@@ -177,7 +216,9 @@ class Engine:
         return ((not cats or c.category.lower() in cats) and c.points >= f.min_points
                 and (not f.max_points or c.points <= f.max_points))
 
-    def _intake(self, chals: list[Chal]) -> None:
+    def _intake(self, chals: list[Chal]) -> list[str]:
+        """Returns the challenges that changed while they are being solved."""
+        changed = []
         for c in chals:
             known = self.db.chal(c.id) is not None
             fresh = self.db.put_chal(c)
@@ -190,18 +231,30 @@ class Engine:
             elif not known:
                 self.db.set(c.id, status=Status.NEW if self._wanted(c) else Status.SKIPPED)
                 self._emit_status(c.id)
+            elif fresh and c.id in self.active:
+                changed.append(c.id)
             elif fresh and st in (Status.PARKED.value, Status.NEEDS_YOU.value):
                 self._refill(c.id)
                 self.db.set(c.id, status=Status.NEW, stage=0, reason="new hint or file")
                 self._emit_status(c.id)
         self.wake.set()
+        return changed
+
+    async def _rescope(self, cid: str) -> None:
+        """Start over in a new container if the challenge no longer lists the services that its sessions can reach."""
+        services, _ = await asyncio.to_thread(self.parse_services, self.db.chal(cid))
+        a = self.active.get(cid)
+        if a and a.services is not None and a.services != services:
+            self._set(cid, status=Status.WAITING, reason="the service address changed")
+            self._halt(cid)
 
     async def _poll_loop(self) -> None:
         delay = base = self.cfg.limits.poll_seconds
         while True:
             await asyncio.sleep(delay)
             try:
-                self._intake(await self.platform.poll())
+                for cid in self._intake(await self.platform.poll()):
+                    await self._rescope(cid)
                 await self._score()
                 delay = base
             except Exception as e:
@@ -214,6 +267,40 @@ class Engine:
             self.bus.emit("score", name=s.name, score=s.score, rank=s.rank)
         except Exception as e:
             log.info("score unavailable: %s", type(e).__name__)
+
+    # worker machines ----------------------------------------------------------------
+    async def _check_machines(self) -> None:
+        await asyncio.gather(*(self._check(h) for h in self.hosts.values() if h.remote))
+
+    async def _check(self, h: Host) -> None:
+        """Use a worker only while it answers, has the sandbox image and has every CLI the stages need."""
+        try:
+            info = await h.remote.health()
+            lacking = {s.backend for s in self.cfg.stages} - set(info["backends"])
+            why = "no sandbox image" if not info["image"] else f"no {', '.join(sorted(lacking))} CLI" if lacking else ""
+            h.cap = min(h.cap, int(info["concurrency"]))
+            h.slots = min(h.slots, h.cap)
+        except Exception as e:                  # RemoteError texts are safe to show; others only by type
+            why = str(e) if type(e).__name__ == "RemoteError" else type(e).__name__
+        if why != h.why:
+            self.bus.emit("notice", level="warn" if why else "info",
+                          text=f"machine {h.name}: " + (f"not used: {why}" if why else f"ready, {h.cap} at once"))
+        h.down, h.why = bool(why), why
+        self.wake.set()
+
+    async def _health_loop(self) -> None:
+        while True:
+            await asyncio.sleep(HEALTH_EVERY)
+            await self._check_machines()
+
+    def _host(self, cid: str) -> Host:
+        return self.hosts[self.placed.get(cid, "")]
+
+    def _place(self, cid: str, name: str | None) -> None:
+        self.placed.pop(cid, None)
+        if name is not None:
+            self.placed[cid] = name
+        self.db.put("placed", self.placed)
 
     # scheduling -------------------------------------------------------------------
     def spent(self) -> tuple[int, float]:
@@ -248,14 +335,26 @@ class Engine:
             return f"global budget {lim.global_tokens} tokens reached"
         return ""
 
-    def _held(self) -> str:
-        """Why no model session may start now, or ""."""
+    def _held(self, h: Host) -> str:
+        """Why no model session may start on a machine now, or ""."""
         if reason := self._budget_reason():
             return reason
-        return "usage limit; will continue" if time.monotonic() < self._limited_until else ""
+        return "usage limit; will continue" if time.monotonic() < h.limited_until else ""
 
-    def _busy(self) -> int:
-        return len(self.active) + sum(bool(a.racer and not a.racer.done()) for a in self.active.values())
+    def _busy(self, h: Host) -> int:
+        mine = [a for cid, a in self.active.items() if self._host(cid) is h]
+        return len(mine) + sum(bool(a.racer and not a.racer.done()) for a in mine)
+
+    def _free(self, h: Host) -> int:
+        return 0 if h.down or time.monotonic() < h.limited_until else h.slots - self._busy(h)
+
+    def _pick_host(self, cid: str) -> Host | None:
+        """Where a challenge can start now. It stays with its /work, unless that machine is gone."""
+        name = self.placed.get(cid)
+        if name is not None and not self.hosts[name].down:
+            return self.hosts[name] if self._free(self.hosts[name]) > 0 else None
+        best = max(self.hosts.values(), key=self._free)
+        return best if self._free(best) > 0 else None
 
     async def _trim(self) -> None:
         """Remove containers of finished challenges, then the oldest idle ones above the limit."""
@@ -263,9 +362,11 @@ class Engine:
         closed = [k for k in idle if self.db.state(k)["status"] not in OPEN]
         kept = [k for k in idle if k not in closed]
         gone = closed + kept[:max(0, len(kept) - IDLE_BOXES)]
+        gone += [k for k in self.placed if self._host(k).remote and k not in self.active
+                 and self.db.state(k)["status"] not in OPEN]
         await asyncio.gather(*(self._drop_box(k) for k in gone), return_exceptions=True)
 
-    def _next(self) -> str | None:
+    def _next(self) -> tuple[str, Host] | None:
         """Best expected value first: cheap stages first, then many solves, then few points."""
         waiting = []
         early_open = False
@@ -277,42 +378,44 @@ class Engine:
             early_open |= nxt < HELD_STAGE
             if c.id not in self.active:
                 waiting.append((nxt, -(c.solves or 0), c.points, c.id))
-        waiting.sort()
-        if not waiting:
-            return None
-        stage, *_, cid = waiting[0]
-        if stage >= HELD_STAGE and early_open:
-            return None                     # stages 1 and 2 finish everywhere before any stage 3 starts
-        return cid
+        for stage, *_, cid in sorted(waiting):
+            if stage >= HELD_STAGE and early_open:
+                return None                 # stages 1 and 2 finish everywhere before any stage 3 starts
+            if h := self._pick_host(cid):
+                return cid, h
+        return None
 
     async def _schedule_loop(self) -> None:
         while True:
             self.wake.clear()
             await self._trim()
             now = time.monotonic()
-            if self.slots < self.cfg.limits.concurrency and now - self._last_limit > RECOVER_AFTER:
-                self.slots, self._last_limit = self.slots + 1, now
-            self.slots = min(self.slots, self.cfg.limits.concurrency)
+            for h in self.hosts.values():
+                if h.slots < h.cap and now - h.last_limit > RECOVER_AFTER:
+                    h.slots, h.last_limit = h.slots + 1, now
+                h.slots = min(h.slots, h.cap)
             stop = self._budget_reason()
             if stop and not self._budget_noticed:
                 self.bus.emit("notice", level="warn", text=f"{stop}; no new work, still polling")
             self._budget_noticed = bool(stop)
-            blocked = bool(stop) or not self.ready.is_set() or now < self._limited_until
-            while not blocked and self._busy() < self.slots and (cid := self._next()):
-                self._launch(cid)
-            waiting_on_limit = now < self._limited_until or not self.ready.is_set()
+            blocked = bool(stop) or not self.ready.is_set()
+            while not blocked and (pick := self._next()):
+                self._launch(*pick)
+            limits = [h.limited_until for h in self.hosts.values() if not h.down and now < h.limited_until]
+            waiting_on_limit = bool(limits) or not self.ready.is_set()
             if not self.active and not waiting_on_limit:
                 self.idle.set()
             else:
                 self.idle.clear()
             try:
-                left = self._limited_until - time.monotonic()
+                left = min(limits, default=0) - time.monotonic()
                 await asyncio.wait_for(self.wake.wait(), min(5, left) if left > 0 else 5)
             except asyncio.TimeoutError:
                 pass
 
-    def _launch(self, cid: str) -> None:
+    def _launch(self, cid: str, h: Host) -> None:
         stage = max(1, self.db.state(cid)["stage"])
+        self._place(cid, h.name)
         task = asyncio.create_task(self._work(cid), name=f"work-{cid}")
         self.active[cid] = Active(task, stage)
         task.add_done_callback(lambda t: self._finished(cid, t))
@@ -364,6 +467,15 @@ class Engine:
         return box
 
     async def _drop_box(self, cid: str) -> None:
+        """End a challenge's container. A worker also deletes its copy of /work."""
+        h = self._host(cid)
+        if h.remote:
+            try:
+                if not h.down:
+                    await h.remote.drop(cid)
+            except Exception as e:
+                log.warning("%s could not drop %s: %s", h.name, cid, type(e).__name__)
+            return self._place(cid, None)
         box = self.boxes.get(cid)
         if box:
             await box.stop()                    # forgotten only afterwards: a cancelled stop is repeated by stop()
@@ -387,21 +499,24 @@ class Engine:
             a = self.active.get(cid)
             if a and a.racer:                       # it shares this container, and ends by itself after a solve
                 await asyncio.wait({a.racer})
-        except asyncio.CancelledError:
+        except BaseException as e:
             a = self.active.get(cid)
             if a and a.racer:
                 if not a.racer.cancelling():        # a second cancel would interrupt its own cleanup
                     a.racer.cancel()
                 await asyncio.gather(a.racer, return_exceptions=True)
-            if not self._stopping:
+            if isinstance(e, asyncio.CancelledError) and not self._stopping:
                 await asyncio.shield(self._drop_box(cid))
             raise
         if self.db.state(cid)["status"] not in OPEN:
             await self._drop_box(cid)
 
     async def _work_inner(self, cid: str) -> None:
-        chal = self.db.chal(cid)
-        services, rejected = await asyncio.to_thread(self.parse_services, chal)
+        chal = None
+        while chal != (chal := self.db.chal(cid)):      # again if a poll changed it meanwhile
+            services, rejected = await asyncio.to_thread(self.parse_services, chal)
+        if a := self.active.get(cid):
+            a.services = services
         why = self._needs_you(chal, services, rejected)
         if why and not self.db.get(f"force:{cid}"):
             return self._set(cid, status=Status.NEEDS_YOU, reason=why)
@@ -410,8 +525,11 @@ class Engine:
         st = self.db.state(cid)
         if st["stage"] == 0:
             self._set(cid, status=Status.TRIAGE, reason="")
-            box = await self._box(chal, services)
-            res = await triage(chal, box, self.db, evidence_dir=evidence, pattern=pattern, bus=self.bus)
+            if remote := self._host(cid).remote:
+                res = await remote.triage(chal, services, pattern=pattern)
+            else:
+                box = await self._box(chal, services)
+                res = await triage(chal, box, self.db, evidence_dir=evidence, pattern=pattern, bus=self.bus)
             self._set(cid, stage=1, brief=res.brief, flag_re=pattern.pattern)
             if len(res.candidates) == 1:
                 g = await self.gate.submit(cid, res.candidates[0], source="triage")
@@ -428,14 +546,14 @@ class Engine:
                     if not await self.gate.is_solved(cid):
                         return self._set(cid, status=Status.NEEDS_YOU, reason=f"no answer for {flags.mask(row['flag'])} and "
                                          "attempts are limited; send it with f, or press r to go on without it")
-                g = await self.gate.submit(cid, row["flag"], source=row["source"], manual=True)
+                g = await self.gate.submit(cid, row["flag"], source=row["source"], checked=True)
                 if g.status in ("correct", "already_solved"):
                     return self._record_solve(cid)
                 if g.status in ("needs_you", "auth"):
                     return self._set(cid, status=Status.NEEDS_YOU, reason=g.text)
         stage_no = self.db.state(cid)["stage"]
         await self.ready.wait()
-        if why := self._held():                 # another challenge reached the limit during triage
+        if why := self._held(self._host(cid)):  # another challenge reached the limit during triage
             return self._set(cid, status=Status.WAITING, reason=why)
         self._set(cid, status=Status.SOLVING, reason="")
         await self._apply(cid, stage_no, *await self._stage(cid, stage_no, services))
@@ -443,14 +561,21 @@ class Engine:
     async def _stage(self, cid: str, stage_no: int, services: list[Service]) -> tuple[StageRun, StageResult]:
         chal, st = self.db.chal(cid), self.db.state(cid)
         stage = self.cfg.stages[min(stage_no, len(self.cfg.stages)) - 1]
-        box = await self._box(chal, services)
-        _, evidence = self._paths(cid)
-        tools = Tools(chal, box, self.db, self.gate, self.bus, self.cfg, evidence, stage_no,
-                      f"{stage.backend}:{stage.model}", self.ready)
-        run = StageRun(chal, stage, stage_no, tools, self.server, self.db, self.bus, self.make_session,
-                       lambda tokens, usd: self._budget_reason(), self._attempt_used(cid, stage_no))
-        if self.db.state(cid)["status"] == Status.SOLVED.value:     # solved while this one was being set up
-            tools.solved.set()
+        on_usage, used = lambda tokens, usd: self._budget_reason(), self._attempt_used(cid, stage_no)
+        if remote := self._host(cid).remote:
+            run = remote.make_stage_run(chal, stage, stage_no, services, self.cfg, on_usage, self.ready, used)
+        else:
+            box = await self._box(chal, services)
+            _, evidence = self._paths(cid)
+            tools = Tools(chal, box, self.db, self.gate, self.bus, self.cfg, evidence, stage_no,
+                          f"{stage.backend}:{stage.model}", self.ready)
+            run = StageRun(chal, stage, stage_no, tools, self.server, self.db, self.bus, self.make_session, on_usage,
+                           used)
+        await self.ready.wait()                 # all of this may have changed during the setup
+        if self.db.state(cid)["status"] == Status.SOLVED.value:
+            run.tools.solved.set()
+        elif why := self._held(self._host(cid)):
+            return run, StageResult("held", reason=why)
         a = self.active.get(cid)
         if a:
             a.runs.append(run)
@@ -477,23 +602,30 @@ class Engine:
         elif res.outcome == "needs_you":
             self._set(cid, status=Status.NEEDS_YOU, reason=res.reason)
         elif res.outcome == "limited":
-            self._limit(res)
+            self._limit(res, self._host(cid))
             self._set(cid, status=Status.WAITING, reason="usage limit; will continue")
         elif res.outcome == "error":
-            self._backend_error(cid, res.reason)
-        elif res.reason.startswith("global budget"):
+            h = self._host(cid)
+            if h.remote:
+                await self._check(h)
+            if h.down:                              # not the challenge's fault; it continues on another machine
+                self._set(cid, status=Status.WAITING, reason=f"lost {h.name}: {res.reason}"[:300])
+            else:
+                self._backend_error(cid, res.reason)
+        elif res.outcome == "held" or res.reason.startswith("global budget"):
             self._set(cid, status=Status.WAITING, reason=res.reason)
         else:
             self._errors.pop(cid, None)
-            self._attempt_over(cid, stage_no)
-            tries = self.db.get(f"tries:{cid}:{stage_no}", 0) + 1
-            self.db.put(f"tries:{cid}:{stage_no}", tries)
-            if tries <= run.stage.retries:
-                self._set(cid, status=Status.WAITING, reason=res.reason)
-            elif stage_no >= len(self.cfg.stages):
-                self._park(cid, res.reason)
-            else:
-                self._set(cid, status=Status.WAITING, stage=stage_no + 1, reason=res.reason)
+            with self.db.atomic():                  # a crash in between would grant the same stage its caps again
+                self._attempt_over(cid, stage_no)
+                tries = self.db.get(f"tries:{cid}:{stage_no}", 0) + 1
+                self.db.put(f"tries:{cid}:{stage_no}", tries)
+                if tries <= run.stage.retries:
+                    self._set(cid, status=Status.WAITING, reason=res.reason)
+                elif stage_no >= len(self.cfg.stages):
+                    self._park(cid, res.reason)
+                else:
+                    self._set(cid, status=Status.WAITING, stage=stage_no + 1, reason=res.reason)
 
     def _park(self, cid: str, reason: str) -> None:
         if any(r["status"] == "unproven" for r in self.db.submissions(cid)):
@@ -502,23 +634,25 @@ class Engine:
         else:
             self._set(cid, status=Status.PARKED, reason=reason)
 
-    def _limit(self, res: StageResult) -> None:
-        self._limit_hits += 1
-        self._last_limit = time.monotonic()
-        wait = LIMIT_WAIT[min(self._limit_hits, len(LIMIT_WAIT)) - 1]
+    def _limit(self, res: StageResult, h: Host) -> None:
+        """Each machine has its own login, so a limit slows down only that machine."""
+        h.limit_hits += 1
+        h.last_limit = time.monotonic()
+        wait = LIMIT_WAIT[min(h.limit_hits, len(LIMIT_WAIT)) - 1]
         if res.resets_at:
             wait = min(max(wait, res.resets_at - time.time() + 5), 6 * 3600)
-        self._limited_until = max(self._limited_until, time.monotonic() + wait)
-        self.slots = max(1, self.slots // 2)
-        self.bus.emit("notice", level="warn",
-                      text=f"model usage limit; waiting {int(wait)}s, then {self.slots} at once")
+        h.limited_until = max(h.limited_until, time.monotonic() + wait)
+        h.slots = max(1, h.slots // 2)
+        self.bus.emit("notice", level="warn", text=f"model usage limit{' on ' + h.name if h.name else ''}; "
+                                                   f"waiting {int(wait)}s, then {h.slots} at once")
 
     def _backend_error(self, cid: str, reason: str) -> None:
         n = self._errors[cid] = self._errors.get(cid, 0) + 1
         if n >= ERROR_LIMIT:
             self._set(cid, status=Status.PARKED, reason=f"backend error: {reason}"[:300])
         else:
-            self._limited_until = max(self._limited_until, time.monotonic() + ERROR_WAIT * n)
+            h = self._host(cid)
+            h.limited_until = max(h.limited_until, time.monotonic() + ERROR_WAIT * n)
             self._set(cid, status=Status.WAITING, reason=f"backend error, retrying: {reason}"[:300])
 
     # recording ------------------------------------------------------------------------
@@ -604,9 +738,10 @@ class Engine:
             return "already racing two models"
         if a.stage >= len(self.cfg.stages):
             return "no stronger stage to race"
-        if self.paused() or (why := self._held()):
+        h = self._host(cid)
+        if self.paused() or (why := self._held(h)):
             return "paused" if self.paused() else why
-        if self._busy() >= self.slots:
+        if self._busy(h) >= h.slots:
             return "no free slot"
         a.racer = asyncio.create_task(self._race(cid, a.stage + 1), name=f"race-{cid}")
         return f"racing {self.cfg.stages[a.stage].model}"
@@ -614,11 +749,14 @@ class Engine:
     async def _race(self, cid: str, stage_no: int) -> None:
         chal = self.db.chal(cid)
         services, _ = await asyncio.to_thread(self.parse_services, chal)
+        a = self.active.get(cid)
+        if not a or a.services != services:         # it would share a container with another scope
+            return self.bus.emit("notice", level="warn", text=f"{chal.name}: not raced, its service address changed")
         run, res = await self._stage(cid, stage_no, services)
         if res.outcome == "solved":
             self._record_solve(cid)
         elif res.outcome == "limited":
-            self._limit(res)
+            self._limit(res, self._host(cid))
         elif res.outcome == "failed":
             self._attempt_over(cid, stage_no)
 
@@ -645,7 +783,9 @@ class Engine:
     async def set_config(self, cfg: PlayConfig) -> None:
         cfg.validate()
         self.cfg = cfg
-        self.slots = cfg.limits.concurrency
+        for name, cap in [("", cfg.limits.concurrency), *((m.name, m.concurrency) for m in cfg.machines)]:
+            if h := self.hosts.get(name):       # machines added now are used from the next start
+                h.cap = h.slots = cap
         if self.config_path:
             save(cfg, self.config_path)
         for c in self.db.chals():               # filters may have changed

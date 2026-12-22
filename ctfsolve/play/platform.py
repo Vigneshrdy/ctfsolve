@@ -12,6 +12,8 @@ submit never raises for platform or network trouble: it returns a SubmitResult.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
@@ -112,14 +114,13 @@ class CTFPlatform:
     max_file = 4 * 1024 ** 3   # bytes; a larger attachment counts as missing
 
     def __init__(self, url: str, *, token: str | None = None, username: str | None = None,
-                 password: str | None = None, bus=None, filters=None, local_lab: bool = False):
+                 password: str | None = None, bus=None, filters=None):
         if "@" in urlsplit(url if "//" in url else f"//{url}").netloc:
             raise ValueError("put credentials in token/username/password, not in the URL")
         self.base_url = url.rstrip("/")
         self.bus = bus
         self._token, self._username, self._password = token, username, password
         self._filters = filters
-        self._local_lab = local_lab
         self._client = None
         self._plain: httpx.AsyncClient | None = None   # no login: the only client that talks to other hosts
         self._dest: Path | None = None
@@ -224,7 +225,16 @@ class CTFPlatform:
         self._connected()
         if not self._is_ctfd:
             return None
-        return int((await self._get(Endpoints.Challenges.detail(str(chal_id)))).get("attempts") or 0)
+        used = (await self._get(Endpoints.Challenges.detail(str(chal_id)))).get("attempts")
+        return used if type(used) is int and used >= 0 else None
+
+    async def identity(self) -> str:
+        self._connected()
+        if self._is_ctfd:
+            me = await self._get(Endpoints.Auth.ME)
+            return f"user {int(me['id'])}, team {me.get('team_id') or '-'}"
+        return f"user {self._username}" if self._username else \
+            "token " + hashlib.sha256(str(self._token).encode()).hexdigest()[:16]
 
     async def _list(self) -> dict[str, dict | Challenge]:
         """One request: every visible challenge, as raw JSON on CTFd and as ctfbridge's model elsewhere."""
@@ -311,11 +321,19 @@ class CTFPlatform:
         TemplateEngineContext.initialize(None, Path(ctfdl.__file__).parent / "resources" / "templates")
         engine = TemplateEngineContext.get()
         used = {e.chal.dir for e in self._index.values() if e.chal.dir}
+        # Which challenge each folder was made for: a later start may list other challenges under the same names.
+        listing = self._dest / ".ctfsolve" / "folders.json"
+        owners = json.loads(listing.read_text()) if listing.exists() else {}
+
+        def taken(path: Path, cid: str) -> bool:
+            owner = owners.get(path.relative_to(self._dest).as_posix())
+            return path in used or owner != cid and (owner is not None or path.exists())
+
         cores = []
         for cid in sorted(ids, key=lambda i: (len(i), i)):   # stable, so equal names keep their folder on a rerun
             entry = self._index[cid]
             path, title, n = self._dest / engine.render_path("default", entry.core), entry.core.name, 1
-            while path in used:
+            while taken(path, cid):
                 entry.core.name = f"{title} {cid}" + (f" {n}" if n > 1 else "")
                 path, n = self._dest / engine.render_path("default", entry.core), n + 1
             if not path.resolve().is_relative_to(self._dest):   # a symlink planted in the tree
@@ -323,7 +341,12 @@ class CTFPlatform:
                 continue
             entry.chal.dir = path
             used.add(path)
+            owners[path.relative_to(self._dest).as_posix()] = cid
             cores.append(entry.core)
+        listing.parent.mkdir(exist_ok=True, mode=0o700)
+        tmp = listing.with_name("folders.tmp")
+        tmp.write_text(json.dumps(owners))
+        os.replace(tmp, listing)
 
         emitter = EventEmitter()
         done = 0
@@ -356,7 +379,8 @@ class CTFPlatform:
             path = entry.chal.dir / "files" / att.name
             url = att.download_info.url or ""
             source = urlsplit(url).path   # CTFd signs the query anew on every request
-            have = path.is_file() and path.resolve() == path and self._got.get(path, source) == source
+            have = (path.is_file() and path.resolve() == path and path.stat().st_size <= self.max_file
+                    and self._got.get(path, source) == source)
             if have or (att.download_info.type == DownloadType.HTTP and await self._fetch(url, path)):
                 self._got[path] = source
                 files.append(path)
@@ -393,7 +417,7 @@ class CTFPlatform:
             if _origin(url) != _origin(self.base_url):
                 # This machine makes the request, so a challenge must not be able to name its private neighbours. The
                 # checked address is the one connected to; the name stays in the Host header and the TLS handshake.
-                ip = await asyncio.to_thread(public_address, target.host, self._local_lab)
+                ip = await asyncio.to_thread(public_address, target.host, False)
                 client = self._plain
                 more = {"headers": {"Host": target.netloc.decode()}, "extensions": {"sni_hostname": target.host}}
                 target = target.copy_with(host=ip)

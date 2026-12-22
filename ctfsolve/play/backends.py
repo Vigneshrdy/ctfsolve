@@ -272,11 +272,20 @@ class _TurnBasedSession:
         await self.cli.close()
 
 
-_LIMIT = re.compile(r"(usage|rate)[ _-]?limit|too many requests|insufficient_quota|quota exceeded|\b429\b", re.I)
+_LIMIT = re.compile(r"(usage|rate)[ _-]?limit|too many requests|insufficient_quota|quota exceeded|"
+                    r"\b(status|code|http|error)\W{0,8}429\b", re.I)
 
 
-def _is_limit(text: str) -> bool:
-    return bool(_LIMIT.search(text))
+def _is_limit(error: dict | str) -> bool:
+    """A status decides; without one, the error code or the wording. Other fields, such as a request id, say nothing."""
+    if isinstance(error, str):
+        return bool(_LIMIT.search(error))
+    if isinstance(error.get("data"), dict):
+        return _is_limit(error["data"])
+    for key in ("statusCode", "status_code", "status", "code"):
+        if str(error.get(key)).isdecimal():
+            return int(error[key]) == 429
+    return any(_is_limit(str(error.get(key) or "")) for key in ("code", "type", "message"))
 
 
 class CodexSession(_TurnBasedSession):
@@ -328,7 +337,7 @@ class CodexSession(_TurnBasedSession):
                         self.stage.model, self.text, "end_turn")
         elif kind in ("turn.failed", "error"):
             text = str((ev.get("error") or {}).get("message") or ev.get("message") or "") or json.dumps(ev)
-            return RateLimited(None, text[:200]) if _is_limit(json.dumps(ev)) else Failed(text[:300])
+            return RateLimited(None, text[:200]) if _is_limit(ev.get("error") or ev) else Failed(text[:300])
         return None
 
 
@@ -360,8 +369,9 @@ class OpenCodeSession(_TurnBasedSession):
                               t.get("output", 0) + t.get("reasoning", 0)),
                         self.stage.model, self.text, str(part.get("reason", "")))
         elif kind == "error":
-            text = json.dumps(ev.get("error") or part)
-            return RateLimited(None, text[:300]) if _is_limit(text) else Failed(text[:300])
+            error = ev.get("error") or part
+            text = json.dumps(error)
+            return RateLimited(None, text[:300]) if _is_limit(error) else Failed(text[:300])
         return None
 
 

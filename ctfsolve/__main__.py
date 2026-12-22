@@ -126,11 +126,12 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog="ctfsolve")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    if argv[:1] == ["play"]:        # needs the pinned packages of pyproject.toml; every other command is stdlib only
+    if argv[:1] in (["play"], ["worker"]):     # needs the pinned packages of pyproject.toml; every other command is stdlib only
         from .play.app import add_parser, main as play
         add_parser(sub)
         return play(ap.parse_args(argv))
     sub.add_parser("play", help="download, solve and submit a whole event on its own")
+    sub.add_parser("worker", help="lend this machine to a `play` run on another machine of the tailnet")
 
     ins = sub.add_parser("instance", help="local challenge instances (Docker, loopback only)")
     ins_sub = ins.add_subparsers(dest="action", required=True)

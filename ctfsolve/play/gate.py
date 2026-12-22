@@ -20,7 +20,7 @@ from typing import Callable
 from ..verify import normalize
 from .bus import Bus
 from .db import DB
-from .flags import body_of, derive_pattern, is_placeholder, mask
+from .flags import CODE, body_of, derive_pattern, find_flags, is_placeholder, mask
 from .types import Platform, Status, Submit, SubmitResult
 
 log = logging.getLogger(__name__)
@@ -29,11 +29,13 @@ COOLDOWNS = (0, 30, 120, 300)          # by number of wrong answers so far
 DONE = (Submit.CORRECT.value, Submit.ALREADY.value)
 UNCERTAIN = ("pending", Submit.UNKNOWN.value)
 MAX_UNKNOWN = 3
+NO_ANSWER = "no answer to the last try, which may have used an attempt"
 MAX_FLAG = 1000
 MIN_BODY = 6
 PIECE = 4                              # typed fragments at least this long count as typing the flag
 
 _ANSI = re.compile(rb"\x1b\[[0-9;?]{0,32}[A-Za-z]")
+_TOKEN = re.compile(rb"(?:[0-9a-fA-F]{2}[ ,:]){5,}[0-9a-fA-F]{2}|[\w+/=-]{8,}")
 _GLUE = re.compile(r"[\s'\"\\+,]")     # what a shell or script can put between the pieces of a typed string
 
 
@@ -55,31 +57,50 @@ def _typed(target: str, history: str) -> bool:
     return all(covered)
 
 
-def has_evidence(runs, flag: str) -> bool:
+def _typed_encoded(cmd: str, text: str, shown: list[bytes]) -> bool:
+    """True if a command holds the text as base64, hex or rot13 that the challenge had not shown before."""
+    data, exact = cmd.encode(), re.compile(re.escape(text))
+    if not find_flags(data, exact):
+        return False
+    own = _TOKEN.sub(lambda m: b" " if any(m[0] in s for s in shown) else m[0], data)
+    return bool(find_flags(own, exact))
+
+
+def has_evidence(runs, flag: str, description: str = "") -> bool:
     """True if a command printed the flag without it having been typed first.
 
-    `runs` is ordered by n. Once the flag or its body was typed, output holding the flag counts only if the body had
-    already come out of the challenge before anything typed it. This catches guesses, not a model that sets out to
-    encode one: where a flag came from cannot be proven from commands and output alone.
+    `runs` is ordered by n, the order in which they started. An output is judged against every command that had
+    started by the time it was complete. Once the flag or its body was typed, output holding the flag counts only if
+    the body had already come out of the challenge before anything typed it. This catches guesses, also encoded ones,
+    not a model that sets out to compute one: where a flag came from cannot be proven from commands and output alone.
     """
     body = body_of(flag)
     long_body = len(body) >= MIN_BODY
     needle, body_bytes = flag.encode(), body.encode()
     typed_as = _GLUE.sub("", body if long_body else flag)
     typed = body_seen = False
-    history = ""
-    for r in runs:
-        history += "\0" + _GLUE.sub("", r["cmd"])
+    history, started, shown = "", list(runs), [description.encode()]
+    for r in sorted((r for r in started if r["seen"] is not None), key=lambda r: (r["seen"], r["n"])):
+        while started and started[0]["n"] <= r["seen"]:
+            cmd = started.pop(0)["cmd"]
+            history += "\0" + _GLUE.sub("", cmd)
+            typed = typed or _typed_encoded(cmd, body if long_body else flag, shown)
         typed = typed or _typed(typed_as, history)
         try:
             out = _ANSI.sub(b"", Path(r["evidence"]).read_bytes())
         except OSError:
             continue
+        shown.append(out)
         if needle in out and (not typed or body_seen):
             return True
         if long_body and not typed and body_bytes in out:
             body_seen = True
     return False
+
+
+def _from_triage(runs, flag: str) -> bool:
+    return any(flag.encode() in Path(r["evidence"]).read_bytes() for r in runs
+               if r["stage"] == 0 and Path(r["evidence"]).is_file())
 
 
 class Gate:
@@ -91,10 +112,13 @@ class Gate:
         self._solves: list[tuple[str, str, str]] = []      # confirmed, callbacks not run yet
 
     def on_solved(self, fn: Callable) -> None:
-        """fn(cid, flag, source), plain or async. Runs after the locks are released, so it may be slow."""
+        """fn(cid, flag, source), plain or async; flag and source are empty if none of ours was confirmed. Runs after
+        the locks are released, so it may be slow."""
         self._callbacks.append(fn)
 
-    async def submit(self, cid: str, raw: str, *, source: str, manual: bool = False) -> GateResult:
+    async def submit(self, cid: str, raw: str, *, source: str, manual: bool = False,
+                     checked: bool = False) -> GateResult:
+        """`manual`: the operator decided to send it. `checked`: it passed the checks before an interruption."""
         flag = normalize(raw)
         chal = self.db.chal(cid)
         if chal is None or not flag or len(flag) > MAX_FLAG or not flag.isprintable():
@@ -102,7 +126,7 @@ class Gate:
         if is_placeholder(flag):
             return self._reject(cid, flag, "placeholder",
                                 "That is a placeholder, not the real flag. Keep solving; do not submit it again.")
-        if not manual:
+        if not (manual or checked):
             stored = self.db.state(cid)["flag_re"]
             pattern = re.compile(stored) if stored else derive_pattern("", chal)
             if not pattern.fullmatch(flag):
@@ -112,27 +136,32 @@ class Gate:
                 self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: the description shows this flag as an example. "
                                     "Find the real one.")
-            if not await asyncio.to_thread(has_evidence, self.db.runs(cid), flag):
+            runs = self.db.runs(cid)
+            if CODE.search(flag) and await asyncio.to_thread(_from_triage, runs, flag):
+                self._propose(cid, flag, source)
+                return self._reject(cid, flag, "no_evidence", "Not sent: this looks like a piece of source code. "
+                                    "Find out what the program prints or checks.")
+            if not await asyncio.to_thread(has_evidence, runs, flag, chal.description):
                 self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: you typed this flag; no command derived it. "
                                     "Have a script compute and print it from the challenge data, then submit.")
         async with self._chal_locks[cid]:
-            result = await self._locked(cid, flag, source)
+            result = await self._locked(cid, flag, source, manual)
         while self._solves:
             await self._notify(*self._solves.pop())
         return result
 
-    async def _locked(self, cid: str, flag: str, source: str) -> GateResult:
-        if done := await self._settled(cid, flag, source):
+    async def _locked(self, cid: str, flag: str, source: str, manual: bool) -> GateResult:
+        if done := await self._settled(cid, flag, source, manual):
             return done
         wait = min(self.db.get(f"gate:cooldown:{cid}", 0) - self.clock(), COOLDOWNS[-1])
         if wait > 0:
             self.bus.emit("log", cid, text=f"submission of {mask(flag)} waits {wait:.0f}s after a wrong answer")
             await self.sleep(wait)
         async with self._queue:
-            return await self._send(cid, flag, source)
+            return await self._send(cid, flag, source, manual)
 
-    async def _settled(self, cid: str, flag: str, source: str) -> GateResult | None:
+    async def _settled(self, cid: str, flag: str, source: str, manual: bool) -> GateResult | None:
         """An answer that needs no submission, or None."""
         rows = self.db.submissions(cid)
         solved = self.db.state(cid)["status"] == Status.SOLVED.value
@@ -151,9 +180,11 @@ class Gate:
                 return await self._solved(cid, uncertain[-1]["flag"], uncertain[-1]["source"], Submit.ALREADY.value)
             if state is None:
                 return self._unknown(cid, flag)
+            if prior in uncertain and self.db.chal(cid).max_attempts and not manual:
+                return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
         return None
 
-    async def _send(self, cid: str, flag: str, source: str) -> GateResult:
+    async def _send(self, cid: str, flag: str, source: str, manual: bool) -> GateResult:
         """Runs under the queue lock: pauses and rate limits are account-wide, so they hold every challenge."""
         used_key = f"gate:used:{cid}"
         unknowns = delays = 0
@@ -165,9 +196,11 @@ class Gate:
             # The platform's counter lags behind ours between polls and includes teammates; trust the higher one.
             used = max(self.db.get(used_key, 0), chal.attempts)
             if chal.max_attempts:
-                used = max(used, await self._attempts(cid))
-            if chal.max_attempts and chal.max_attempts - used <= 1:
-                return self._hold(cid, flag, source, chal.max_attempts - used)
+                now = await self._attempts(cid)
+                used = max(used, now or 0)
+                left = "unknown number of" if now is None else max(chal.max_attempts - used, 0)
+                if now is None or left <= 1:        # the last one is never used from here, not even by hand
+                    return self._hold(cid, flag, source, f"{left} attempt(s) left", "enter it on the platform")
 
             # Durable before sending: a crash from here on leaves a row that forces a solved check.
             self.db.put(used_key, used + 1)
@@ -198,6 +231,8 @@ class Gate:
                     state = await self.is_solved(cid)
                 if state:
                     return await self._solved(cid, flag, source, Submit.ALREADY.value)
+                if chal.max_attempts:               # it may have used one; only the operator risks another
+                    return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
                 if state is None or unknowns >= MAX_UNKNOWN:
                     return self._unknown(cid, flag)
                 continue
@@ -240,14 +275,14 @@ class Gate:
             log.warning("solved check for %s failed: %s", cid, type(e).__name__)
             return None
 
-    async def _attempts(self, cid: str) -> int:
-        """Attempts used according to the platform right now. CTFd cannot reserve one, so a teammate who submits in the
+    async def _attempts(self, cid: str) -> int | None:
+        """Attempts used according to the platform right now, None if it does not say. CTFd cannot reserve one, so a teammate who submits in the
         moment between this answer and our request can still make ours the last."""
         try:
-            return await self.platform.attempts(cid) or 0
+            return await self.platform.attempts(cid)
         except Exception as e:
             log.warning("attempts of %s not available: %s", cid, type(e).__name__)
-            return 0
+            return None
 
     async def _reconnect(self) -> bool:
         try:
@@ -274,24 +309,25 @@ class Gate:
         return self._reject(cid, flag, Submit.UNKNOWN.value,
                             "The platform did not answer clearly; the result is unknown. Submit the same flag again later.")
 
-    def _hold(self, cid: str, flag: str, source: str, left: int) -> GateResult:
+    def _hold(self, cid: str, flag: str, source: str, why: str, how: str) -> GateResult:
         prior = self.db.submission(cid, flag)
         if prior is None or prior["status"] not in UNCERTAIN:      # an uncertain row must keep forcing the solved check
             self.db.put_submission(cid, flag, "held", source)
-        reason = f"{max(left, 0)} attempt(s) left; candidate {mask(flag)} not sent"
+        reason = f"{why}; candidate {mask(flag)} not sent, {how}"
         self.db.set(cid, status=Status.NEEDS_YOU, reason=reason)
         self.bus.emit("chal", cid, status=Status.NEEDS_YOU.value, reason=reason)
         return self._reject(cid, flag, Status.NEEDS_YOU.value,
-                            "Not sent: it would use the last attempt. The operator will decide. Stop here.")
+                            "Not sent: attempts are limited. The operator will decide. Stop here.")
 
     async def _solved(self, cid: str, flag: str, source: str, status: str) -> GateResult:
-        self.db.put_submission(cid, flag, status, source)
-        self.db.set(cid, status=Status.SOLVED, reason="")
+        with self.db.atomic():
+            self.db.put_submission(cid, flag, status, source)
+            self.db.set(cid, status=Status.SOLVED, reason="")
         self._emit(cid, flag, status)
         # already_solved says nothing about this flag: a teammate may have solved it with another one
         by = source if status == Submit.CORRECT.value else ""
         self.bus.emit("solved", cid, by=by, model=by, points=self.db.chal(cid).points)
-        self._solves.append((cid, flag, source))
+        self._solves.append((cid, flag if by else "", by))
         return GateResult(status, "Correct. The challenge is solved. Stop now.")
 
     async def _notify(self, cid: str, flag: str, source: str) -> None:
