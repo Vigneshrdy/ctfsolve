@@ -396,6 +396,15 @@ class LimitsTest(Base):
         await self.finish(e)
         self.assertEqual(sum(r["turns"] for r in e.db.usage("1")), 3)
 
+    async def test_repeated_unproven_flags_end_the_stage(self):
+        cfg = self.config()
+        cfg.stages = cfg.stages[:1]
+        p = FakePlatform([chal("1")], {"1": FLAG})
+        e = self.engine(p, {HAIKU: [("submit", FLAG)] * 5}, cfg)
+        await self.finish(e)
+        self.assertEqual((p.sent, self.status(e, "1")), ([], "needs_you"))
+        self.assertEqual(sum(r["turns"] for r in e.db.usage("1")), 4)
+
     async def test_one_submission_is_possible_after_a_cap(self):
         c = chal("1")
         gate = mock.Mock(submit=mock.AsyncMock(return_value=mock.Mock(status="wrong", text="Wrong flag.")))

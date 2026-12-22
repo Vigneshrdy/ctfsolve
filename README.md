@@ -1,8 +1,64 @@
 # ctfsolve
 
-A small, stdlib-only CTF solver framework. It runs a language model against a challenge, keeps every command inside a locked-down Docker container, and submits flags to a CTF platform. The main goal is the fewest tokens per verified solution.
+Two solvers in one package. `ctfsolve play` works through a whole event on its own: it logs in, downloads every challenge, solves several at a time and submits the flags. `ctfsolve run` is the older solver for one challenge on a local lab; it needs only the standard library, and the sections after "Play a whole event" describe it.
 
-Scope: authorized local lab challenges only. The included lab runs a local CTFd instance on 127.0.0.1.
+It runs a language model against a challenge, keeps every command inside a locked-down Docker container, and submits flags to a CTF platform. The main goal is the fewest tokens per verified solution.
+
+Scope: events whose rules allow AI agents, and local labs. The included lab runs a local CTFd instance on 127.0.0.1.
+
+## Play a whole event
+
+Once per machine (needs `uv`, Docker, and a logged-in `claude`, `codex` or `opencode` CLI; `tmux` for live windows):
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e .
+docker build -t ctfsolve-play:1 -f sandbox/play.Dockerfile sandbox/
+```
+
+Then, per event:
+
+```bash
+.venv/bin/ctfsolve play                                   # asks for the URL and a login, then needs nothing more
+.venv/bin/ctfsolve play --resume --out runs/<event>       # continue after a quit or a crash
+CTF_TOKEN=... .venv/bin/ctfsolve play https://ctf.example --rules-allow-ai --headless --until-done
+```
+
+Results are in `runs/<event>/`: `flags.json`, and `<category>/<challenge>/writeup.md` for each solve. The state, all command
+output and the transcripts are in `runs/<event>/.ctfsolve/` (private to you; it holds candidate flags).
+
+**How a challenge is solved.** A script without a model looks through the files first. Then one model session at a time works
+in the challenge's own container: Haiku, Sonnet, Opus by default. Each stage has a turn, dollar and context cap, and hands a
+short note to the next. Stage 3 starts only when no challenge is left in stages 1 and 2. A challenge that fails every stage
+is parked; `r` tries it again.
+
+**What is submitted.** Only a flag that matches the format, is no placeholder, and was printed by a command before a model
+typed it. Wrong answers are followed by waits of 0, 30, 120 and 300 s. If attempts are limited, the last one is never used;
+the challenge shows `needs you` with the candidate.
+
+**What a solver can reach.** Only the services that the platform lists for its challenge. Not the internet, this machine, the
+platform or other challenges. `--local-lab` permits services with private addresses.
+
+**Keys.** `p` pause, `s` skip, `r` retry, `x` race a second model, `h` hint, `f` submit a flag, `o` open the files, `w` live
+window of the solver, `l` log, `c` settings (saved to `config.toml`), `q` quit.
+
+**Limits.** `--concurrency` (6), `--budget` (25 list-price dollars), `--category`, `--only ID`, `--min-points`,
+`--max-points`, `--stages`. Dollar figures are list prices for comparison; on a subscription nothing is billed per token.
+
+**Phone dashboard.** `--web <tailnet-ip>:7800`. The key is in `runs/<event>/.ctfsolve/web.key`. It shows progress and allows
+hint, retry and skip. It speaks plain HTTP, which a tailnet encrypts; any other address needs `--web-public` and a TLS proxy.
+
+**More machines.** On each worker: `CTFSOLVE_WORKER_KEY=<same secret, 32+ characters> ctfsolve worker --bind <its tailnet
+ip>:7799 --concurrency 3`. On the machine that runs `play`, set the same variable and add to `config.toml`:
+
+```toml
+[[machines]]
+name = "omen"
+url = "http://100.64.0.5:7799"
+concurrency = 5
+```
+
+Every machine uses its own CLI login. If a login reaches its usage limit, only that machine slows down and waits; accounts are
+never switched. Flags are always submitted by the machine that runs `play`.
 
 ## Requirements
 
@@ -137,6 +193,9 @@ Design rules:
 
 ## Tests
 
+`scripts/test-play.sh [module ...]` runs the tests of `play`, a few processes at a time. They use a mock CTFd, scripted models and
+real Docker, and cost no tokens. The rest of this section is about the older solver.
+
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
@@ -161,6 +220,17 @@ python3 -m unittest discover -s tests -p "test_*.py"
 Live tests skip unless `CTFD_TOKEN` is set and the lab is up. `scripts/test.sh` sets the token when the lab answers.
 
 ## Limitations
+
+`play`:
+
+- Tested end to end against CTFd only. Other platforms go through ctfbridge and have not been tried.
+- Workers were tried as separate processes on one machine, not across two machines.
+- Instances that must be started on the platform, browser bots and callbacks are not supported; such challenges show `needs you`.
+- A model that sets out to fake evidence can do so: where a flag came from cannot be proven from commands and output alone.
+- Codex reports tokens only at the end of a message, so within a stage only its turn cap applies.
+
+The older solver:
+
 
 - Lab challenges are toy encodings. Results do not show performance on real CTF categories.
 - Sandbox image has no pwn, crypto, or forensics tooling yet.

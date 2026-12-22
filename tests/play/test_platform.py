@@ -313,6 +313,9 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.name for c in await p.poll()], ["Keep", "Cheap", "Other"])
         p = await self.platform(filters=Filters(categories=["web"], min_points=100))
         self.assertEqual([c.name for c in await p.poll()], ["Keep"])
+        cid = next(c.id for c in await (await self.platform()).poll() if c.name == "Cheap")
+        p = await self.platform(filters=Filters(only=[cid]))
+        self.assertEqual([c.name for c in await p.poll()], ["Cheap"])
 
     async def test_download_events_reach_the_bus(self):
         for name in ("A", "B"):

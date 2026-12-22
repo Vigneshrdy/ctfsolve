@@ -33,6 +33,7 @@ from .types import Box, Chal
 
 SAME_COMMAND_LIMIT = 3
 IDLE_TURN_LIMIT = 5
+UNPROVEN_LIMIT = 3              # flags sent without evidence before a stage ends
 NOTE_CHARS = 1600               # about 400 tokens
 NOTE_TIMEOUT = 90
 NUDGES = 1
@@ -155,7 +156,7 @@ class Tools:
         self._outputs = {hashlib.sha256(Path(r["evidence"]).read_bytes()).digest()
                          for r in db.runs(chal.id) if Path(r["evidence"]).exists()}
         self._news = False
-        self._idle = 0
+        self._idle = self._unproven = 0
         self._last_word = False     # the one submission after a cap was used
 
     def end(self, reason: str) -> None:
@@ -229,6 +230,11 @@ class Tools:
         elif res.status in ("needs_you", "auth"):
             self.needs_you = self.db.state(self.chal.id)["reason"] or "the platform login expired; press r after fixing it"
             self.end("needs you")
+        elif res.status == "no_evidence":
+            self._unproven += 1
+            if self._unproven >= UNPROVEN_LIMIT:
+                self.end(f"{UNPROVEN_LIMIT} submissions without evidence")
+                return prompts.HANDOFF
         return res.text
 
 

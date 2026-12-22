@@ -213,7 +213,7 @@ class Engine:
     def _wanted(self, c: Chal) -> bool:
         f = self.cfg.filters
         cats = [x.lower() for x in f.categories]
-        return ((not cats or c.category.lower() in cats) and c.points >= f.min_points
+        return ((not f.only or c.id in f.only) and (not cats or c.category.lower() in cats) and c.points >= f.min_points
                 and (not f.max_points or c.points <= f.max_points))
 
     def _intake(self, chals: list[Chal]) -> list[str]:

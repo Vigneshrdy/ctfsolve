@@ -18,17 +18,18 @@ class Windows:
         self.live, self.session = Path(live), f"ctfsolve-{run_id}"
         self.live.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.tmux = shutil.which("tmux")
-        self.open: set[str] = set()
+        self.open: dict[str, str] = {}      # challenge -> tmux window id; a name like "1" would mean an index
         self._off = bus.subscribe(self._on_event)
 
     def _path(self, cid: str) -> Path:
         return self.live / ("".join(c if c.isalnum() or c in "-_" else "_" for c in cid)[:80] + ".log")
 
-    def _run(self, *args: str) -> bool:
+    def _run(self, *args: str) -> str:
+        """The output, or "" if it failed."""
         if not self.tmux:
-            return False
-        return subprocess.run([self.tmux, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              timeout=5).returncode == 0
+            return ""
+        p = subprocess.run([self.tmux, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        return "" if p.returncode else p.stdout.strip()
 
     def _on_event(self, ev: Event) -> None:
         if ev.chal_id is None:
@@ -56,20 +57,19 @@ class Windows:
         if cid in self.open:
             return
         path = self._path(cid)
-        view = ["-n", path.stem, "tail", "-n", "200", "-F", str(path)]
-        if self._run("new-session", "-d", "-s", self.session, *view) \
+        view = ["-P", "-F", "#{window_id}", "-n", path.stem, "tail", "-n", "200", "-F", str(path)]
+        if window := self._run("new-session", "-d", "-s", self.session, *view) \
                 or self._run("new-window", "-d", "-t", self.session + ":", *view):
-            self.open.add(cid)
+            self.open[cid] = window
 
     def _close(self, cid: str) -> None:
-        if cid in self.open:
-            self.open.discard(cid)
-            self._run("kill-window", "-t", f"{self.session}:={self._path(cid).stem}")
+        if window := self.open.pop(cid, ""):
+            self._run("kill-window", "-t", window)
 
     def attach(self, cid: str) -> list[str] | None:
         if cid not in self.open:
             return None
-        return [self.tmux, "attach-session", "-t", f"{self.session}:={self._path(cid).stem}"]
+        return [self.tmux, "attach-session", "-t", f"{self.session}:{self.open[cid]}"]
 
     def stop(self) -> None:
         self._off()

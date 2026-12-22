@@ -11,6 +11,8 @@ Found by comparing every upstream Python file against this repository (exact-lin
 | verialabs/ctf-agent | MIT, Copyright (c) 2026 Veria Labs, Inc. | Output cap value `24_000` chars; cooldown schedule `(0, 30, 120, 300, 600)` and its indexing idiom | `ctfsolve/output.py:11`, `ctfsolve/verify.py:22` |
 | ljagiello/ctf-skills (source of skills under `~/.agents/skills`) | MIT (per skill frontmatter; no copyright line in the files) | Category skill text, loaded at runtime from `skills_root` and sent to the model | `ctfsolve/triage.py`, `lab/config.*.json` |
 
+Used as dependencies of `ctfsolve play`, not copied: ctf-dl, ctfbridge, Textual (versions pinned in `pyproject.toml`).
+
 Design inputs cited in `docs/` but **not copied** (no code shape in common): pentest-copilot (MIT, BugBase Pte Ltd), ctfdex (no licence), AUTOCTF (no top-level licence), CTFd-Python, auto-ctfd (MIT), ctf-dl (MIT).
 
 Skills `ctf-stego` and `ctf-network` have no licence or source metadata. Their origin is unknown.

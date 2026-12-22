@@ -45,6 +45,7 @@ def add_parser(sub) -> None:
     p.add_argument("--concurrency", type=int)
     p.add_argument("--budget", type=float, help="global budget in list-price dollars, 0 = none")
     p.add_argument("--category", action="append", help="only this category (repeatable)")
+    p.add_argument("--only", action="append", metavar="ID", help="only this challenge id (repeatable)")
     p.add_argument("--min-points", type=int)
     p.add_argument("--max-points", type=int)
     p.add_argument("--stages", type=int, help="use only the first N stages")
@@ -61,7 +62,7 @@ def configure(args) -> PlayConfig:
     cfg = load(args.config)
     for value, section, key in ((args.concurrency, cfg.limits, "concurrency"), (args.budget, cfg.limits, "global_usd"),
                                 (args.category, cfg.filters, "categories"),
-                                (args.min_points, cfg.filters, "min_points"),
+                                (args.only, cfg.filters, "only"), (args.min_points, cfg.filters, "min_points"),
                                 (args.max_points, cfg.filters, "max_points")):
         if value is not None:
             setattr(section, key, value)

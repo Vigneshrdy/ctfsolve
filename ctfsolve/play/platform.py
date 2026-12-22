@@ -296,7 +296,8 @@ class CTFPlatform:
             return True
         points = _field(listed, "value") or 0
         cats = {c.lower() for c in f.categories}
-        return ((not cats or str(_field(listed, "category") or "").lower() in cats)
+        return ((not f.only or str(_field(listed, "id")) in f.only)
+                and (not cats or str(_field(listed, "category") or "").lower() in cats)
                 and points >= f.min_points and (not f.max_points or points <= f.max_points))
 
     # --- files -------------------------------------------------------------------------------------------

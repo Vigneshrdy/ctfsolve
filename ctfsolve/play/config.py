@@ -46,6 +46,7 @@ class Filters:
     categories: list[str] = field(default_factory=list)
     min_points: int = 0
     max_points: int = 0            # 0 = no maximum
+    only: list[str] = field(default_factory=list)      # platform ids; empty = all
     unsolved: bool = False         # do not download challenges that are already solved
 
 

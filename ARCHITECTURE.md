@@ -1,8 +1,41 @@
 # ctfsolve architecture
 
-Status: describes the tree at commit `c875aa9` plus the uncommitted work in progress on
-`ctfsolve/runmeta.py`, `bench.py`, `ctfsolve/report.py` and `scripts/clean.sh`. Where a statement
-depends on that in-progress work, it says so.
+Section 0 describes `ctfsolve play` (package `ctfsolve/play/`). Sections 1 to 9 describe the older single-challenge solver as
+of commit `c875aa9`; `play` shares only
+`verify.normalize` and the archive limits with it.
+
+## 0. `ctfsolve play`
+
+One asyncio process, no model calls of its own. Everything needed to resume is in SQLite.
+
+```
+platform.py  login, download (ctf-dl, ctfbridge), polling, one POST per submission
+    |
+engine.py    schedule, stages, budgets, pause/resume, machines  ----> bus.py ----> tui.py, web.py, windows.py, log lines
+    |                                                                 (events; never holds plain flags)
+worker.py    one stage: caps, loop detection, handoff note
+    |-- backends.py   claude / codex / opencode as a child process with its own tools switched off
+    |-- mcp.py        loopback tool server: `run` and `submit`, one unguessable key per session
+    |-- box.py        one container per challenge; one TCP forwarder per listed service
+    `-- gate.py       the only caller of platform.submit
+db.py        challenges, commands, submissions, token usage, settings of the run
+remote.py    the same stage on another machine: signed HTTP over the tailnet
+```
+
+Rules that hold everywhere:
+
+- **Evidence.** The full output of every command is stored outside the container before the model sees it. A command is recorded
+  before it starts, so an output is judged against everything typed by the time it was complete.
+- **One submission path.** A row is written before each POST. After a crash or a lost answer the solved state is checked
+  first; with limited attempts only the operator sends it again.
+- **Network.** The solver's network has no route out. A forwarder accepts one address and port pair, resolved once and pinned.
+  Addresses of the platform and of this machine are refused; private ones too, except with `--local-lab`.
+- **Caps** are enforced by the tools, not by the model: once one is reached they return a request for the handoff note.
+  What a stage has spent survives a restart.
+- **Budget.** Costs are computed from reported tokens and list prices (`prices.py`). A session that ended without reporting is
+  counted with the rest of its stage budget and shown separately.
+- **Workers** run a stage with their own login and Docker, decide again which services are allowed, and send every command back.
+  They ask the orchestrator to submit and cannot make it accept a solve.
 
 ## 1. Purpose and scope
 
