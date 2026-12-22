@@ -63,7 +63,8 @@ def configure(args) -> PlayConfig:
 
 def event_folder(url: str) -> Path:
     parts = urlsplit(url)
-    return Path("runs") / (re.sub(r"[^A-Za-z0-9.-]", "_", parts.netloc.rpartition("@")[2]) or "event")
+    name = parts.netloc.rpartition("@")[2] + parts.path.rstrip("/")     # several events can share one host
+    return Path("runs") / (re.sub(r"[^A-Za-z0-9.-]", "_", name) or "event")
 
 
 def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
@@ -71,7 +72,7 @@ def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: 
     root = (out or event_folder(info.url)).resolve()
     bus = Bus()
     platform = CTFPlatform(info.url, token=info.token, username=info.username, password=info.password, bus=bus,
-                           filters=cfg.filters)
+                           filters=cfg.filters, local_lab=cfg.options.local_lab)
     holder: dict[str, Windows] = {}
 
     def make_box(chal, work, services):
@@ -81,7 +82,8 @@ def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: 
         root, cfg, platform, bus=bus, resume=resume, config_path=config_path, cleanup=cleanup, make_gate=Gate,
         make_box=make_box,
         make_session=lambda stage, system, url: backends.SESSIONS[stage.backend](stage, system, url),
-        parse_services=lambda c: parse_services(c, platform_url=info.url, local_lab=cfg.options.local_lab),
+        parse_services=lambda c: parse_services(c, platform_url=info.url, also=platform.base_url,
+                                                local_lab=cfg.options.local_lab),
         attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None)
     if windows:
         holder["w"] = Windows(engine.state / "live", engine.run_id, bus)
@@ -133,6 +135,8 @@ def summary(engine: Engine) -> str:
         lines.append(f"{str(stage) + ' ' + model:34}{t[0]:7}{t[1]:10}{t[2]:10}{t[3]:11}{t[4]:9}{t[5]:9.4f}")
     tokens, usd = engine.spent()
     lines.append(f"total tokens {tokens}, list-price equivalent ${usd:.4f}")
+    if hidden := engine.db.get("unreported_usd", 0.0):
+        lines.append(f"not included: sessions stopped before they reported their tokens, at most ${hidden:.2f}")
     if won:
         lines.append(f"per solve, failed challenges included: {tokens // won} tokens, ${usd / won:.4f}")
     return "\n".join(lines)
@@ -156,6 +160,9 @@ async def headless(engine: Engine, until_done: bool) -> int:
         await engine.stop()
         print(summary(engine))
         engine.db.close()
+    if engine.failed:
+        print(f"error: {engine.failed}", file=sys.stderr)
+        return 1
     return 0
 
 

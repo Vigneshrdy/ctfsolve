@@ -7,10 +7,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from unittest import mock
 
 from ctfbridge.exceptions import ChallengesUnavailableError, RateLimitError, SubmissionError
 
+from ctfsolve.play import platform as platform_mod
 from ctfsolve.play.bus import Bus
 from ctfsolve.play.config import Filters
 from ctfsolve.play.platform import AuthError, CTFPlatform, PlatformError
@@ -41,7 +42,7 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         done = self.ctfd.add_challenge("Done", files={"a": b"a"})
         self.ctfd.add_challenge("Open", files={"b": b"b"})
         self.ctfd.solve_by_teammate(done)
-        p = await self.platform(filters=SimpleNamespace(categories=[], min_points=0, max_points=0, unsolved=True))
+        p = await self.platform(filters=Filters(unsolved=True))
         index = {c.name: c for c in await p.download(self.dest)}
         self.assertTrue(index["Done"].solved)
         self.assertIsNone(index["Done"].dir)
@@ -357,11 +358,74 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         cid = self.ctfd.add_challenge("A", files={"moved.bin": b""})
         self.ctfd.redirects = {next(iter(self.ctfd.blobs)): f"{other.url}{moved}?token=s3"}
         self.ctfd.add_file_url(cid, f"{other.url}{direct}?token=s3")
-        chal, = await (await self.platform(**self.login())).download(self.dest)
+        chal, = await (await self.platform(**self.login(), local_lab=True)).download(self.dest)
         self.assertEqual([f.read_bytes() for f in chal.files], [b"moved", b"direct"])
         self.assertEqual(len(other.requests), 2)
         for _, _, headers in other.requests:
             self.assertFalse({h.lower() for h in headers} & {"authorization", "cookie", "csrf-token"})
+
+    async def test_attachments_cannot_make_this_machine_call_private_hosts(self):
+        other = self.enterContext(MockCTFd())
+        path = other.add_file(other.add_challenge("x"), "in.bin", b"internal")
+        cid = self.ctfd.add_challenge("A", files={"moved.bin": b""})
+        self.ctfd.redirects = {next(iter(self.ctfd.blobs)): other.url + path}
+        self.ctfd.add_file_url(cid, other.url + path)
+        with self.assertLogs("ctfsolve.play.platform"):
+            chal, = await (await self.platform()).download(self.dest)
+        self.assertEqual((chal.files, len(chal.missing_files)), ([], 2))
+        self.assertEqual(other.requests, [])
+
+    async def test_checked_address_is_the_one_used(self):
+        other = self.enterContext(MockCTFd())
+        path = other.add_file(other.add_challenge("x"), "in.bin", b"blob")
+        port = other.url.rpartition(":")[2]
+        self.ctfd.add_file_url(self.ctfd.add_challenge("A"), f"http://files.example.com:{port}{path}?token=s3")
+        with mock.patch.object(platform_mod, "public_address", lambda host, lab: "127.0.0.1"):
+            chal, = await (await self.platform()).download(self.dest)
+        self.assertEqual([f.read_bytes() for f in chal.files], [b"blob"])
+        headers = {k.lower(): v for k, v in dict(other.requests[-1][2]).items()}
+        self.assertEqual(headers["host"], f"files.example.com:{port}")
+
+    async def test_existing_file_behind_a_link_is_not_adopted(self):
+        cid = self.ctfd.add_challenge("A")
+        p = await self.platform()
+        chal, = await p.download(self.dest)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "answers.json").write_text("sentinel")
+        (chal.dir / "files").symlink_to(outside)
+        self.ctfd.add_file(cid, "answers.json", b"x")
+        p.detail_refresh = 0
+        chal, = await p.poll()
+        self.assertEqual((chal.files, chal.missing_files), ([], ["answers.json"]))
+        self.assertEqual((outside / "answers.json").read_text(), "sentinel")
+
+    async def test_colliding_names_get_their_own_folders(self):
+        first = self.ctfd.add_challenge("Alpha", files={"f": b"1"})
+        self.ctfd.add_challenge(f"Alpha {first + 2 * 2}", files={"f": b"2"})
+        ids = [int(c) for c in self.ctfd.challenges]
+        self.ctfd.add_challenge("Alpha", files={"f": b"3"})
+        third = max(int(c) for c in self.ctfd.challenges)
+        self.ctfd.challenges[ids[1]]["name"] = f"Alpha {third}"
+        index = await (await self.platform()).download(self.dest)
+        self.assertEqual(len({c.dir for c in index}), 3)
+        self.assertEqual([c.files[0].read_bytes() for c in index], [b"1", b"2", b"3"])
+
+    async def test_attachment_size_is_bounded(self):
+        self.ctfd.add_challenge("A", files={"big": b"x" * 5000, "small": b"y"})
+        p = await self.platform()
+        p.max_file = 1000
+        with self.assertLogs("ctfsolve.play.platform"):
+            chal, = await p.download(self.dest)
+        self.assertEqual(([f.name for f in chal.files], chal.missing_files), (["small"], ["big"]))
+        self.assertEqual([f.name for f in (chal.dir / "files").iterdir()], ["small"])
+
+    async def test_attempts_are_read_fresh(self):
+        cid = self.ctfd.add_challenge("A", max_attempts=3)
+        p = await self.platform()
+        await p.download(self.dest)
+        self.ctfd.challenges[cid]["tries"] = 2
+        self.assertEqual(await p.attempts(str(cid)), 2)
 
 
 if __name__ == "__main__":

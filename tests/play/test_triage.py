@@ -153,6 +153,10 @@ class TriageTest(unittest.IsolatedAsyncioTestCase):
         (self.work / "s.css").write_text("body{color:red} someCTF{abc_def}")
         self.assertEqual((await self.triage(pattern=GENERIC)).candidates, ["someCTF{abc_def}"])
 
+    async def test_source_code_around_a_prefix_is_not_a_candidate(self):
+        (self.work / "solve.py").write_text('body = text.lstrip("lactf{").rstrip("}")\n')
+        self.assertEqual((await self.triage()).candidates, [])
+
     async def test_broken_box_and_missing_python_still_give_a_brief(self):
         self.chal.files = [Path("a/chall.bin")]
         self.chal.missing_files = ["big.iso"]

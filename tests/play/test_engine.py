@@ -1,6 +1,8 @@
 """Scheduler, stage caps, ladder, budget, resume, polling and operator actions, with a fake platform, box and model."""
 
 import asyncio
+import contextlib
+import io
 import json
 import stat
 import tempfile
@@ -8,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from ctfsolve.play import app
 from ctfsolve.play import engine as engine_mod
 from ctfsolve.play import prompts, worker
 from ctfsolve.play.backends import Done, Failed, RateLimited, Turn, Usage
@@ -16,7 +19,7 @@ from ctfsolve.play.control import ConnectError
 from ctfsolve.play.engine import Engine
 from ctfsolve.play.gate import Gate
 from ctfsolve.play.triage import TriageResult
-from ctfsolve.play.types import Chal
+from ctfsolve.play.types import Chal, Service, Submit, SubmitResult
 
 from .fakes import FakeBox, FakePlatform, FakeSession
 
@@ -40,8 +43,13 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.briefed: list[str] = []
         FakeBox.live = 0
 
-        async def fake_triage(c, box, db, **kw):
+        self.proof = True           # triage recorded the output its candidates came from
+
+        async def fake_triage(c, box, db, *, evidence_dir, **kw):
             self.briefed.append(c.id)
+            path = evidence_dir / "triage.txt"
+            path.write_text("\n".join(self.candidates) if self.proof else "")
+            db.add_run(c.id, db.next_run(c.id), 0, "triage", 0, path)
             return TriageResult("brief of " + c.name, list(self.candidates))
         self.enterContext(mock.patch.object(engine_mod, "triage", fake_triage))
 
@@ -98,15 +106,16 @@ class SolveTest(Base):
 
     async def test_one_triage_flag_is_submitted_without_a_model(self):
         self.candidates = [FLAG]
-        real = Gate.submit
+        p = FakePlatform([chal("1")], {"1": FLAG})
+        e = self.engine(p, {})
+        await self.finish(e)
+        self.assertEqual((self.status(e, "1"), p.sent, self.sessions), ("solved", [("1", FLAG)], []))
 
-        async def with_evidence(gate, cid, raw, *, source, manual=False):
-            return await real(gate, cid, raw, source=source, manual=True)
-        with mock.patch.object(Gate, "submit", with_evidence):
-            e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), {})
-            await self.finish(e)
-        self.assertEqual(self.status(e, "1"), "solved")
-        self.assertEqual(self.sessions, [])
+    async def test_triage_flag_without_recorded_output_is_not_sent(self):
+        self.candidates, self.proof = [FLAG], False
+        p = FakePlatform([chal("1")], {"1": FLAG})
+        await self.finish(self.engine(p, {}))
+        self.assertEqual(p.sent, [])
 
     async def test_several_triage_flags_are_not_guessed(self):
         self.candidates = [FLAG, "ctf{other_one}"]
@@ -152,10 +161,18 @@ class LadderTest(Base):
         self.assertIn("turn cap 6", [ev.data.get("reason") for ev in self.events])
 
     async def test_budget_cap_ends_stage(self):
-        with mock.patch.object(FakeSession, "usage", Usage(2, 200_000, 0, 0)):      # $0.04 x 5 on Haiku's long tier
+        with mock.patch.object(FakeSession, "usage", Usage(2, 100, 0, 100_000)):      # $0.05 of output, small context
             e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [("run", f"echo {i}") for i in range(30)]})
             await self.finish(e)
         self.assertLessEqual(e.db.usage("1")[0]["turns"], 2)
+        self.assertIn("budget cap $0.05", [ev.data.get("reason") for ev in self.events])
+
+    async def test_context_cap_ends_stage(self):
+        with mock.patch.object(FakeSession, "usage", Usage(2, 0, 85_000, 0)):         # $0.0009, above 80k tokens
+            e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [("run", f"echo {i}") for i in range(30)]})
+            await self.finish(e)
+        self.assertLessEqual(e.db.usage("1")[0]["turns"], 2)
+        self.assertIn("context cap 80000", [ev.data.get("reason") for ev in self.events])
 
     async def test_same_command_three_times_ends_stage(self):
         e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [("run", "echo a")] * 5})
@@ -229,6 +246,76 @@ class LimitsTest(Base):
         self.assertEqual(self.status(e, "2"), "new")
         self.assertTrue(any("still polling" in ev.data.get("text", "") for ev in self.events))
 
+    async def test_polling_goes_on_after_the_budget_stop(self):
+        cfg = self.config(concurrency=1, global_tokens=1000)
+        p = FakePlatform([chal("1"), chal("2")], {})
+        e = self.engine(p, {HAIKU: [("run", "echo a")]}, cfg)
+        cfg.limits.poll_seconds = 0.05
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await asyncio.wait_for(e.idle.wait(), 10)
+        p.chals["2"].solved = True
+        async with asyncio.timeout(5):
+            while self.status(e, "2") != "solved":
+                await asyncio.sleep(0.01)
+        self.assertEqual(len(self.sessions), 1)
+
+    async def test_no_session_starts_if_the_budget_ran_out_during_triage(self):
+        cfg = self.config(global_tokens=1000)
+        slow = asyncio.Event()
+
+        class Late(FakeBox):
+            async def start(box):
+                if box.cid == "2":
+                    await slow.wait()
+                await super().start()
+        e = self.engine(FakePlatform([chal("1"), chal("2")], {}), {HAIKU: [("run", "echo a")]}, cfg)
+
+        def make(c, work, services):
+            box = Late(work, {})
+            box.cid = c.id
+            return box
+        e.make_box = make
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        async with asyncio.timeout(10):
+            while not self.sessions or "1" in e.active:
+                await asyncio.sleep(0.01)
+            slow.set()
+            await e.idle.wait()
+        self.assertEqual((len(self.sessions), self.status(e, "2")), (1, "waiting"))
+
+    async def test_tokens_reported_after_the_solve_are_counted(self):
+        with mock.patch.object(FakeSession, "late_usage", True):
+            e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), {HAIKU: WIN})
+            await self.finish(e)
+        self.assertEqual(self.status(e, "1"), "solved")
+        self.assertEqual(e.spent()[0], FakeSession.usage.total)
+        self.assertEqual(e.db.get("unreported_usd", 0), 0)
+
+    async def test_tokens_never_reported_count_against_the_budget(self):
+        with mock.patch.object(FakeSession, "late_usage", True):
+            e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [("run", "echo a"), Failed("killed")]})
+            with mock.patch.object(engine_mod, "ERROR_LIMIT", 1):
+                await self.finish(e)
+        self.assertAlmostEqual(e.db.get("unreported_usd"), 0.05)
+
+    async def test_idle_containers_are_limited_and_dropped_when_solved(self):
+        p = FakePlatform([chal(str(i)) for i in range(4)], {})
+        with mock.patch.object(engine_mod, "IDLE_BOXES", 2), mock.patch.object(engine_mod, "LIMIT_WAIT", (60,)):
+            cfg = self.config()
+            e = self.engine(p, {HAIKU: [RateLimited(None, "limit")]}, cfg)
+            cfg.limits.poll_seconds = 0.05
+            await e.start()
+            self.addAsyncCleanup(e.stop)
+            async with asyncio.timeout(10):
+                while len(self.sessions) < 4 or e.active or FakeBox.live != 2:
+                    await asyncio.sleep(0.01)
+                for c in p.chals.values():
+                    c.solved = True
+                while FakeBox.live:
+                    await asyncio.sleep(0.01)
+
     async def test_backend_errors_are_retried_then_parked(self):
         with mock.patch.object(engine_mod, "ERROR_LIMIT", 2), mock.patch.object(engine_mod, "ERROR_WAIT", 0.05):
             e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [Failed("boom")]})
@@ -276,6 +363,57 @@ class ResumeTest(Base):
         self.assertEqual(json.loads((self.root / "flags.json").read_text())[0]["model"], HAIKU)
 
 
+    async def test_lost_answer_is_not_resent_when_attempts_are_limited(self):
+        for limit, sent in ((5, []), (0, [("1", FLAG)])):
+            with self.subTest(limit=limit):
+                self.root = self.root / "x"
+                p = FakePlatform([chal("1", max_attempts=limit)], {})
+                e = self.engine(p, {})
+                e.db.put_chal(p.chals["1"])
+                e.db.set("1", status="solving", stage=3)
+                e.db.put_submission("1", FLAG, "pending", "claude:" + HAIKU)
+                await self.finish(e)
+                self.assertEqual(p.sent, sent)
+                self.assertEqual(self.status(e, "1"), "needs_you" if limit else "parked")
+
+    async def test_interrupted_stage_keeps_what_it_has_spent(self):
+        for turns, models in ((5, [HAIKU]), (6, [])):
+            with self.subTest(turns=turns):
+                self.sessions.clear()
+                self.root = self.root / "x"
+                cfg = self.config()
+                cfg.stages = cfg.stages[:1]
+                p = FakePlatform([chal("1")], {})
+                e = self.engine(p, {HAIKU: [("run", f"echo {i}") for i in range(9)]}, cfg)
+                e.db.put_chal(p.chals["1"])
+                e.db.set("1", status="solving", stage=1)
+                e.db.add_usage("1", 1, "claude", HAIKU, turns=turns, input=1, cache_write=0, cache_read=0, output=1,
+                               cost=0.001)
+                await self.finish(e)
+                self.assertEqual(self.models(), models)
+                self.assertEqual(e.db.usage("1")[0]["turns"], 7 if models else 6)
+                self.assertEqual(self.status(e, "1"), "parked")
+
+    async def test_state_belongs_to_one_event_and_one_process(self):
+        p = FakePlatform([], {})
+        e = self.engine(p, {})
+        with self.assertRaisesRegex(ConnectError, "in use"):
+            self.engine(p, {}, resume=True)
+        await self.finish(e)
+        other = FakePlatform([], {})
+        other.base_url = "http://ctf.invalid/other-event"
+        cleaned = []
+
+        async def cleanup(run_id):
+            cleaned.append(run_id)
+        e = self.engine(other, {}, resume=True)
+        e._cleanup = cleanup
+        with self.assertRaisesRegex(ConnectError, "choose another"):
+            await e.start()
+        await e.stop()
+        self.assertEqual(cleaned, [])
+
+
 class PollTest(Base):
     async def start(self, p, scripts, **limits):
         cfg = self.config(**limits)
@@ -309,6 +447,51 @@ class PollTest(Base):
         await self.until(lambda: self.sessions[0].closed and FakeBox.live == 0)
         self.assertEqual(self.status(e, "1"), "solved")
         self.assertFalse((self.root / "flags.json").exists())
+
+    async def test_already_solved_answer_does_not_become_our_flag(self):
+        p = FakePlatform([chal("1")], {})
+
+        async def submit(cid, flag):
+            p.chals["1"].solved = True
+            return SubmitResult(Submit.ALREADY)
+        p.submit = submit
+        e = self.engine(p, {HAIKU: WIN})
+        await self.finish(e)
+        self.assertEqual(self.status(e, "1"), "solved")
+        self.assertFalse((self.root / "flags.json").exists())
+        self.assertFalse((self.root / "misc" / "chal1" / "writeup.md").exists())
+
+    async def test_changed_service_replaces_the_container(self):
+        old, new = [Service("a.example", 1, "a.example")], [Service("a.example", 2, "a.example")]
+        made, scopes = [], [old, old, new]
+        e = self.engine(FakePlatform([chal("1")], {}), {})
+        e.parse_services = lambda c: (scopes.pop(0) if scopes else new, [])
+
+        def make(c, work, services):
+            made.append(services)
+            return FakeBox(work, {})
+        e.make_box = make
+        await self.finish(e)
+        self.assertEqual(made, [old, new], "kept while the scope is the same")
+        self.assertEqual(FakeBox.live, 0)
+
+    async def test_skip_cancels_a_submission_that_waits(self):
+        p = FakePlatform([chal("1")], {"1": FLAG})
+        waiting = asyncio.Event()
+
+        async def sleep(seconds):
+            waiting.set()
+            await asyncio.sleep(0.2)
+        outputs = {"a": b"ctf{looks_right}", **FIND}
+        steps = [("run", "a"), ("submit", "ctf{looks_right}"), ("run", "find"), ("submit", FLAG)]
+        e = self.engine(p, {HAIKU: steps}, outputs=outputs, gate=lambda *a: Gate(*a, sleep=sleep))
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await asyncio.wait_for(waiting.wait(), 10)
+        await e.skip("1")
+        await asyncio.sleep(0.4)
+        self.assertEqual(p.sent, [("1", "ctf{looks_right}")])
+        self.assertEqual(self.status(e, "1"), "skipped")
 
     async def test_new_challenge_and_new_hint_reopen_work(self):
         p = FakePlatform([chal("1", hints=[{"id": 1, "cost": 0, "content": None}])], {})
@@ -358,6 +541,12 @@ class OperatorTest(PollTest):
         await self.until(lambda: self.sessions)
         self.assertIn("off", await e.race("1"))
         e.cfg.options.race = True
+        await e.pause(True)
+        self.assertEqual(await e.race("1"), "paused")
+        await e.pause(False)
+        e.slots = 1
+        self.assertEqual(await e.race("1"), "no free slot")
+        e.slots = 6
         self.assertIn(SONNET, await e.race("1"))
         self.assertIn("already", await e.race("1"))
         await self.until(lambda: self.status(e, "1") == "solved" and not e.active)
@@ -427,6 +616,33 @@ class HostFilesTest(unittest.TestCase):
         (work / "x.txt").write_text("changed")
         worker.stage_files(c, work)
         self.assertEqual((work / "x.txt").read_text(), "changed")
+        (self.dir / "new.bin").write_bytes(b"new")
+        c.files.append(self.dir / "new.bin")
+        worker.stage_files(c, work)
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["1_x.txt", "new.bin", "x.txt"])
+        self.assertEqual((work / "x.txt").read_text(), "changed")
+
+    def test_staging_refuses_links_out_of_the_download_folder(self):
+        (self.dir / "host").mkdir()
+        (self.dir / "host" / "answers.json").write_text("sentinel")
+        (self.dir / "files").symlink_to(self.dir / "host")
+        with self.assertRaises(ValueError):
+            worker.stage_files(chal("1", files=[self.dir / "files" / "answers.json"]), self.dir / "w")
+        self.assertFalse((self.dir / "w").exists())
+
+
+class HeadlessTest(Base):
+    async def test_fatal_error_is_not_success(self):
+        p = FakePlatform([], {})
+
+        async def download(dest):
+            raise OSError("gone")
+        p.download = download
+        with self.assertLogs("ctfsolve.play.engine"), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(await app.headless(self.engine(p, {}), True), 1)
+            self.root = self.root / "ok"
+            self.assertEqual(await app.headless(self.engine(FakePlatform([], {}), {}), True), 0)
 
 
 if __name__ == "__main__":

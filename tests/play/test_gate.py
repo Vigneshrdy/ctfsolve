@@ -23,6 +23,7 @@ class FakePlatform:
         self.solved = False          # or an exception to raise
         self.solved_checks = 0
         self.connects = 0
+        self.used = None             # attempts according to the platform
 
     async def submit(self, cid, flag):
         self.sent.append((cid, flag))
@@ -40,6 +41,9 @@ class FakePlatform:
 
     async def connect(self):
         self.connects += 1
+
+    async def attempts(self, cid):
+        return self.used
 
 
 class GateTest(unittest.IsolatedAsyncioTestCase):
@@ -114,8 +118,28 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_echoed_in_pieces(self):
         self.run_cmd(f"printf 'lactf{{%s}}' {BODY}", FLAG)
+        await self.assert_blocked("no_evidence")
+
+    async def test_pieces_joined_in_one_command(self):
         self.run_cmd("python3 -c 'print(\"lactf{r3cov\" + \"ered_text}\")'", FLAG)
         await self.assert_blocked("no_evidence")
+
+    async def test_pieces_joined_across_commands(self):
+        self.run_cmd("printf 'lactf{r3cov' > /tmp/a", "")
+        self.run_cmd("printf 'ered_text}' > /tmp/b", "")
+        self.run_cmd("cat /tmp/a /tmp/b", FLAG)
+        await self.assert_blocked("no_evidence")
+
+    async def test_a_crib_is_not_the_whole_flag(self):
+        self.run_cmd("python3 xor.py --crib 'lactf{' --guess text", FLAG)
+        self.assertEqual((await self.submit()).status, "wrong")
+        self.assertEqual(len(self.platform.sent), 1)
+
+    async def test_example_from_the_description_is_not_sent(self):
+        self.db.put_chal(Chal("1", "c1", points=100, description=f"flags look like {FLAG}"))
+        self.run_cmd("cat note.txt", FLAG)
+        await self.assert_blocked("no_evidence")
+        self.assertEqual(self.db.submission("1", FLAG)["status"], "unproven", "the operator can still send it")
 
     async def test_heredoc_laundered(self):
         self.run_cmd(f"cat > /work/f <<'E'\n{FLAG}\nE", "")
@@ -262,6 +286,19 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.limit(5, attempts=2)            # more attempts granted: the held candidate can go out
         self.platform.answers = [Submit.CORRECT]
         self.assertEqual((await self.submit("lactf{second_one}")).status, "correct")
+
+    async def test_attempt_of_a_teammate_since_the_last_poll_counts(self):
+        self.limit(3, attempts=1)
+        self.run_cmd("x", FLAG)
+        self.platform.used = 2
+        self.assertEqual((await self.submit()).status, "needs_you")
+        self.assertEqual(self.platform.sent, [])
+
+    async def test_already_solved_does_not_credit_our_flag(self):
+        self.run_cmd("x", FLAG)
+        self.platform.answers = [Submit.ALREADY]
+        self.assertEqual((await self.submit()).status, "already_solved")
+        self.assertEqual([e.data["by"] for e in self.events if e.kind == "solved"], [""])
 
     async def test_unknown_answers_count_as_attempts(self):
         self.limit(3)

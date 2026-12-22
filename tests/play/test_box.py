@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import socket
 import socketserver
 import ssl
@@ -114,6 +115,17 @@ class ParseServicesTest(unittest.TestCase):
                 ok, bad = self.parse(f"nc {host} 1", platform=platform, lab=True)
                 self.assertEqual(ok, [])
                 self.assertIn("is the CTF platform", bad[0])
+
+    def test_this_machine_is_refused_whatever_the_platform_is(self):
+        with mock.patch.object(box, "_is_this_machine", lambda ip: str(ip) == "93.184.216.50"):
+            ok, bad = self.parse("nc pwn.example 1")
+            self.assertEqual((ok, len(bad)), ([], 1))
+            self.assertEqual(len(self.parse("nc pwn.example 1", lab=True)[0]), 1)
+
+    def test_both_addresses_of_a_redirecting_platform_are_excluded(self):
+        chal = Chal("1", "x", connection_info="nc pwn.example 1\nnc web.example 2\nnc 93.184.216.50 3")
+        ok, _ = parse_services(chal, platform_url="https://ctf.example", also="https://pwn.example")
+        self.assertEqual([s.host for s in ok], ["web.example"])
 
     def test_unresolvable_platform_fails_closed(self):
         self.assertEqual(self.parse("nc pwn.example 1", platform="https://gone.example")[0], [])
@@ -277,11 +289,26 @@ class DockerBoxTest(unittest.IsolatedAsyncioTestCase):
             self.skipTest("this machine is offline, so the check would prove nothing")
         docker("exec", f"{a.name}-fwd0", "python3", "-c",
                "import socket; socket.create_connection(('1.1.1.1', 443), 5); socket.gethostbyname('example.com')")
-        for host in ("1.1.1.1", "example.com", real):
-            self.assertIn("FAIL", await self.probe(a, host, 443))
-        r = await a.exec("getent ahosts example.com; cat /etc/resolv.conf")
-        self.assertNotIn(real.encode(), r.output)
+        # Only connect(): a TLS server waits for the client, so waiting for a greeting would fail even when reachable.
+        for host in ("1.1.1.1", real):
+            r = await a.exec("python3 -c \"import socket; s = socket.socket(); s.settimeout(3); "
+                             f"print('errno', s.connect_ex(('{host}', 443)))\"")
+            self.assertRegex(r.output, rb"^errno [1-9]", host)
+        r = await a.exec("getent ahosts example.com")
+        self.assertEqual((r.exit_code, r.output), (2, b""), "2 = name not found")
+        r = await a.exec("cat /etc/resolv.conf")
         self.assertNotIn(b".ts.net", r.output, "the host's search domain must not leak")
+
+    async def test_disk_guard_stops_a_writer_but_not_a_cleanup(self):
+        free = shutil.disk_usage(self.tmp).free
+        a = self.box("a", min_free=free * 2)           # always "low", so only further growth matters
+        await a.start()
+        self.assertEqual((await a.exec("echo fine")).output, b"fine\n")
+        r = await a.exec("while :; do head -c 30000000 /dev/urandom >> big; sync big; sleep 0.1; done", 40)
+        self.assertIn(b"disk is almost full", r.output)
+        self.assertFalse(r.timed_out)
+        r = await a.exec("rm big; ls -A; echo gone")
+        self.assertEqual((r.exit_code, r.output), (0, b"gone\n"))
 
     async def test_challenges_cannot_reach_each_other(self):
         a, b = self.box("a", [self.service.port]), self.box("b", [self.service.port])

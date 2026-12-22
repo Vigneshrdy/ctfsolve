@@ -13,6 +13,7 @@ import html
 import os
 import random
 import re
+import shutil
 import socket
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
@@ -26,6 +27,8 @@ RUN_LABEL = "ctfsolve.play"
 CHAL_LABEL = "ctfsolve.chal"
 LOCAL_DOCKER = "/var/run/docker.sock"
 MAX_SERVICES = 16                                  # challenge text is untrusted; keep the forwarder count bounded
+MIN_FREE = 5 * 1024 ** 3                           # bytes the host's disk keeps, whatever solvers write to /work
+FILE_LIMIT = 4 * 1024 ** 3                         # largest file a solver can create
 SUBNETS = int(IPv4Address("198.18.0.0")), 4096     # /27s of the benchmarking range: never a real service or LAN
 
 SCHEME_PORTS = {"http": 80, "ws": 80, "https": 443, "wss": 443, "ftp": 21, "ssh": 22}
@@ -102,7 +105,18 @@ def _refusal(ip: IPv4Address | IPv6Address, local_lab: bool) -> str:
         return "not a host address"
     if not ip.is_global and not local_lab:                # also false for 100.64.0.0/10
         return "loopback, private or tailnet address"
+    if not local_lab and _is_this_machine(ip):
+        return "address of this machine"
     return ""
+
+
+def public_address(host: str, local_lab: bool = False) -> str:
+    """One checked address for a request made by the host itself. Raises ValueError or OSError. Blocks on DNS."""
+    ips = _addresses(host)
+    for ip in ips:
+        if why := _refusal(ip, local_lab):
+            raise ValueError(why)
+    return str(min(ips, key=lambda ip: (ip.version, int(ip))))
 
 
 def _norm(host: str) -> str:
@@ -119,10 +133,13 @@ def _candidates(text: str) -> list[tuple[str, int | None]]:
     return found + [(m[1], int(m[2])) for m in HOST_PORT.finditer(text)]
 
 
-def parse_services(chal: Chal, *, platform_url: str, local_lab: bool = False) -> tuple[list[Service], list[str]]:
-    """Services named by the platform's own text, as (allowed, "host:port: reason" rejections). Blocks on DNS."""
-    platform = _norm(urlsplit(platform_url).hostname or "")
-    if not platform:
+def parse_services(chal: Chal, *, platform_url: str, also: str = "",
+                   local_lab: bool = False) -> tuple[list[Service], list[str]]:
+    """Services named by the platform's own text, as (allowed, "host:port: reason" rejections). Blocks on DNS.
+
+    `also` is a second URL of the platform, for one that redirects to another host."""
+    platforms = {_norm(urlsplit(u).hostname or "") for u in (platform_url, also or platform_url)}
+    if "" in platforms:
         raise ValueError(f"platform URL has no host: {platform_url!r}")
     platform_ips = None
     allowed: list[Service] = []
@@ -131,13 +148,13 @@ def parse_services(chal: Chal, *, platform_url: str, local_lab: bool = False) ->
 
     def check(host: str) -> tuple[str, str]:
         nonlocal platform_ips
-        if host == platform:
+        if host in platforms:
             return "", "is the CTF platform"
         if not HOSTNAME.fullmatch(host) and ":" not in host:
             return "", "unsupported host name"
         try:
             if platform_ips is None:
-                platform_ips = _addresses(platform)
+                platform_ips = set().union(*map(_addresses, platforms))
         except (OSError, UnicodeError):
             return "", "platform address unknown, cannot rule it out"
         try:
@@ -308,13 +325,18 @@ class DockerBox:
 
     def __init__(self, chal_id: str, work: Path, services: list[Service], category: str = "misc", *, run_id: str,
                  image: str = IMAGE, memory: str = "2g", cpus: str = "2", pids: int = 512,
-                 max_output: int = 2_000_000):
+                 max_output: int = 2_000_000, min_free: int = MIN_FREE):
         if any(not getattr(s, "ip", "") for s in services):
             raise ValueError("services must come from parse_services: the checked address is missing")
         self.work = Path(work).resolve()
         self.services = list(services)
         self.image, self.memory, self.cpus, self.pids, self.max_output = image, memory, cpus, pids, max_output
         self.ptrace = bool(PTRACE.search(category))
+        self.min_free = min_free
+        self._guard: asyncio.Task | None = None
+        self._disk_stops = 0
+        self._up = asyncio.Event()                        # cleared while the disk guard restarts the container
+        self._up.set()
         self.labels = [_run_label(run_id), f"{CHAL_LABEL}={chal_id}"]
         self.name = f"ctfplay-{os.urandom(6).hex()}"
 
@@ -327,6 +349,27 @@ class DockerBox:
             await asyncio.wait([task])                    # on cancellation: let docker finish, then remove it all
             await self.stop()
             raise
+        self._guard = asyncio.create_task(self._watch_disk())
+
+    async def _watch_disk(self) -> None:
+        """/work is a host directory. When the disk runs low and still fills up, end every process in the container.
+
+        ponytail: free space of the whole disk, so another writer can stop this box; per-box quotas need XFS or root."""
+        low = None
+        while True:
+            free = shutil.disk_usage(self.work).free
+            if free >= self.min_free:
+                low = None
+            elif low is None:
+                low = free
+            elif free < low - 10_000_000:             # shrinking use stays possible: the solver can delete files
+                self._disk_stops += 1
+                self._up.clear()
+                await _docker("kill", self.name, check=False)
+                await _docker("start", self.name, check=False)
+                self._up.set()
+                low = shutil.disk_usage(self.work).free
+            await asyncio.sleep(0.5)
 
     async def _start(self) -> None:
         if os.getuid() == 0:
@@ -350,7 +393,7 @@ class DockerBox:
                       *(["--cap-add", "SYS_PTRACE"] if self.ptrace else []),
                       "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
                       "--memory", self.memory, "--memory-swap", self.memory,
-                      "--cpus", self.cpus, "--pids-limit", str(self.pids),
+                      "--cpus", self.cpus, "--pids-limit", str(self.pids), "--ulimit", f"fsize={FILE_LIMIT}",
                       "--user", f"{os.getuid()}:{os.getgid()}",
                       "--mount", f'type=bind,"{mount}",dst=/work', "-w", "/work",
                       # bash as PID 1 reaps orphans and, unlike a child of an init, survives a stray `kill -9 -1`.
@@ -392,6 +435,8 @@ class DockerBox:
         raw = cmd.encode("utf-8", "replace")
         if b"\0" in raw or len(raw) > 100_000:            # the kernel caps one argument at 128 KiB
             return ExecResult(126, b"command not run: it contains a NUL byte or exceeds 100000 bytes")
+        await self._up.wait()
+        stops = self._disk_stops
         proc = await asyncio.create_subprocess_exec(
             "docker", "exec", self.name, "python3", "-I", "-c", RUNNER, str(timeout), str(self.max_output), raw,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=_env())
@@ -407,6 +452,8 @@ class DockerBox:
                 await proc.wait()
         if m := re.search(rb"CTFSOLVE (\d+) ([01]) ([01])\s*$", err):
             return ExecResult(int(m[1]), out, m[2] == b"1", m[3] == b"1")
+        if self._disk_stops != stops:
+            return ExecResult(137, out + b"\n[all processes killed: the disk is almost full; delete large files in /work]")
         # The command killed its runner (for example `kill -9 -1` or out of memory), or the container is gone.
         if (await _docker("inspect", "-f", "{{.State.Running}}", self.name, check=False)).strip() != "true":
             raise BoxError(f"container is not running: {err.decode(errors='replace').strip()[:300]}")
@@ -414,4 +461,8 @@ class DockerBox:
 
     async def stop(self) -> None:
         """Removes by label, so it also works for a box started by a process that has since died."""
+        if self._guard:
+            self._guard.cancel()
+            await asyncio.gather(self._guard, return_exceptions=True)
+            self._guard = None
         await _remove(*self.labels)

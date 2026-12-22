@@ -589,7 +589,7 @@ class Dashboard(Screen):
         symbol, label, colour = STATUS[r.status]
         model = r.model.removeprefix("claude-")
         values = [(f"{symbol} {label}", colour), (r.category, category_colour(r.category)),
-                  (r.name, "bold"), (str(r.points), ""), (f"S{r.stage + 1} {model}" if model else "-", ""),
+                  (r.name, "bold"), (str(r.points), ""), (f"S{r.stage} {model}" if model and r.stage else "-", ""),
                   (str(r.turns or 0), ""), (human(r.tokens), ""), (r.action, DIM)]
         if r.flash_until > now:
             return [(text, f"bold #04130a on {GOOD}") for text, _ in values]

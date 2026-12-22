@@ -1,7 +1,8 @@
 """Submission gate: the only caller of platform.submit.
 
 submission.status values: pending (about to be sent), unknown (sent, no readable answer), queued (known not
-delivered), held (last attempt, waits for the operator), unproven (never printed by a command; not sent), wrong, correct, already_solved.
+delivered), held (last attempt, waits for the operator), unproven (never printed by a command; not sent), wrong,
+correct, already_solved (the challenge is solved; this flag was not confirmed).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ UNCERTAIN = ("pending", Submit.UNKNOWN.value)
 MAX_UNKNOWN = 3
 MAX_FLAG = 1000
 MIN_BODY = 6
+PIECE = 4                              # typed fragments at least this long count as typing the flag
 
 _ANSI = re.compile(rb"\x1b\[[0-9;?]{0,32}[A-Za-z]")
 _GLUE = re.compile(r"[\s'\"\\+,]")     # what a shell or script can put between the pieces of a typed string
@@ -42,19 +44,33 @@ class GateResult:
     text: str      # what the model sees
 
 
+def _typed(target: str, history: str) -> bool:
+    """True if fragments typed in any commands so far cover the whole target."""
+    if len(target) < PIECE:
+        return target in history
+    covered = [False] * len(target)
+    for i in range(len(target) - PIECE + 1):
+        if target[i:i + PIECE] in history:
+            covered[i:i + PIECE] = [True] * PIECE
+    return all(covered)
+
+
 def has_evidence(runs, flag: str) -> bool:
     """True if a command printed the flag without it having been typed first.
 
     `runs` is ordered by n. Once the flag or its body was typed, output holding the flag counts only if the body had
-    already come out of the challenge before anything typed it.
+    already come out of the challenge before anything typed it. This catches guesses, not a model that sets out to
+    encode one: where a flag came from cannot be proven from commands and output alone.
     """
     body = body_of(flag)
     long_body = len(body) >= MIN_BODY
     needle, body_bytes = flag.encode(), body.encode()
     typed_as = _GLUE.sub("", body if long_body else flag)
     typed = body_seen = False
+    history = ""
     for r in runs:
-        typed = typed or typed_as in _GLUE.sub("", r["cmd"])
+        history += "\0" + _GLUE.sub("", r["cmd"])
+        typed = typed or _typed(typed_as, history)
         try:
             out = _ANSI.sub(b"", Path(r["evidence"]).read_bytes())
         except OSError:
@@ -92,9 +108,12 @@ class Gate:
             if not pattern.fullmatch(flag):
                 return self._reject(cid, flag, "format",
                                     "Does not match the flag format; not sent. Submit the complete flag with its prefix.")
+            if flag in chal.description:
+                self._propose(cid, flag, source)
+                return self._reject(cid, flag, "no_evidence", "Not sent: the description shows this flag as an example. "
+                                    "Find the real one.")
             if not await asyncio.to_thread(has_evidence, self.db.runs(cid), flag):
-                if self.db.submission(cid, flag) is None:       # the operator can still send it by hand
-                    self.db.put_submission(cid, flag, "unproven", source)
+                self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: you typed this flag; no command derived it. "
                                     "Have a script compute and print it from the challenge data, then submit.")
         async with self._chal_locks[cid]:
@@ -127,7 +146,7 @@ class Gate:
             return GateResult("duplicate", "Already rejected as wrong; not sent again. Look for a different flag.")
         uncertain = [r for r in rows if r["status"] in UNCERTAIN]
         if uncertain:
-            state = await self._is_solved(cid)
+            state = await self.is_solved(cid)
             if state:
                 return await self._solved(cid, uncertain[-1]["flag"], uncertain[-1]["source"], Submit.ALREADY.value)
             if state is None:
@@ -145,6 +164,8 @@ class Gate:
             chal = self.db.chal(cid)
             # The platform's counter lags behind ours between polls and includes teammates; trust the higher one.
             used = max(self.db.get(used_key, 0), chal.attempts)
+            if chal.max_attempts:
+                used = max(used, await self._attempts(cid))
             if chal.max_attempts and chal.max_attempts - used <= 1:
                 return self._hold(cid, flag, source, chal.max_attempts - used)
 
@@ -174,7 +195,7 @@ class Gate:
                 while unknowns < MAX_UNKNOWN and state is None:
                     await self.sleep(5 * 2 ** unknowns)
                     unknowns += 1
-                    state = await self._is_solved(cid)
+                    state = await self.is_solved(cid)
                 if state:
                     return await self._solved(cid, flag, source, Submit.ALREADY.value)
                 if state is None or unknowns >= MAX_UNKNOWN:
@@ -212,12 +233,21 @@ class Gate:
             log.warning("submit for %s failed: %s", cid, type(e).__name__)
             return SubmitResult(Submit.UNKNOWN)
 
-    async def _is_solved(self, cid: str) -> bool | None:
+    async def is_solved(self, cid: str) -> bool | None:
         try:
             return await self.platform.is_solved(cid)
         except Exception as e:
             log.warning("solved check for %s failed: %s", cid, type(e).__name__)
             return None
+
+    async def _attempts(self, cid: str) -> int:
+        """Attempts used according to the platform right now. CTFd cannot reserve one, so a teammate who submits in the
+        moment between this answer and our request can still make ours the last."""
+        try:
+            return await self.platform.attempts(cid) or 0
+        except Exception as e:
+            log.warning("attempts of %s not available: %s", cid, type(e).__name__)
+            return 0
 
     async def _reconnect(self) -> bool:
         try:
@@ -230,6 +260,11 @@ class Gate:
     # outcomes -------------------------------------------------------------------
     def _emit(self, cid: str, flag: str, status: str) -> None:
         self.bus.emit("submit", cid, status=status, masked=mask(flag))
+
+    def _propose(self, cid: str, flag: str, source: str) -> None:
+        """Keep a flag that was not sent: the operator can still send it by hand."""
+        if self.db.submission(cid, flag) is None:
+            self.db.put_submission(cid, flag, "unproven", source)
 
     def _reject(self, cid: str, flag: str, status: str, text: str) -> GateResult:
         self._emit(cid, flag, status)
@@ -253,7 +288,9 @@ class Gate:
         self.db.put_submission(cid, flag, status, source)
         self.db.set(cid, status=Status.SOLVED, reason="")
         self._emit(cid, flag, status)
-        self.bus.emit("solved", cid, by=source, model=source, points=self.db.chal(cid).points)
+        # already_solved says nothing about this flag: a teammate may have solved it with another one
+        by = source if status == Submit.CORRECT.value else ""
+        self.bus.emit("solved", cid, by=by, model=by, points=self.db.chal(cid).points)
         self._solves.append((cid, flag, source))
         return GateResult(status, "Correct. The challenge is solved. Stop now.")
 

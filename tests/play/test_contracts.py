@@ -20,13 +20,16 @@ class ConfigTest(unittest.TestCase):
         cfg.machines = [config.Machine("omen", "http://100.64.0.2:8765", 5)]
         cfg.filters.categories = ["web", 'odd "name"']
         cfg.stages[0].retries = 1
+        cfg.stages[1].model = "local/some-model"
+        cfg.prices = {"local/some-model": [0.0, 0.0, 0.0, 0.5]}
         config.save(cfg, self.path)
         self.assertEqual(config.load(self.path), cfg)
 
     def test_rejects_unknown_keys_wrong_types_and_expensive_haiku(self):
         for text in ('[limits]\nconcurency = 3\n', '[limits]\nconcurrency = "3"\n', '[limits]\nconcurrency = 0\n',
                      '[secrets]\ntoken = "x"\n', '[[stages]]\nmodel = "claude-haiku-5-5"\nmax_context = 100000\n',
-                     '[[stages]]\nbackend = "other"\n'):
+                     '[[stages]]\nbackend = "other"\n', '[[stages]]\nbackend = "codex"\nmodel = "unpriced"\n',
+                     '[prices]\nx = [1]\n'):
             self.path.write_text(text)
             with self.subTest(text=text), self.assertRaises(config.ConfigError):
                 config.load(self.path)

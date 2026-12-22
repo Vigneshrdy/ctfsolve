@@ -179,7 +179,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     first = app.screen.selected()
                     last = self.order(app)[-1]
                     self.fakes[-1].db.set(last, status=Status.SOLVING)
-                    bus.emit("chal", last, status="solving", stage=1, model="claude-sonnet-5-6", turns=4)
+                    bus.emit("chal", last, status="solving", stage=2, model="claude-sonnet-5-6", turns=4)
                     bus.emit("usage", last, model="m", stage=1, input=1000, cache_write=0, cache_read=500, output=0,
                              cost=0.25)
                     bus.emit("run", last, cmd="ls -la", exit_code=0, chars=9, preview="total 0")
@@ -195,7 +195,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((app.screen.tokens, app.screen.cost), (1500, 0.25))
                     self.fakes[-1].db.add_usage(last, 0, "claude", "m", turns=15, input=10, cache_write=0,
                                                 cache_read=0, output=0, cost=0.1)
-                    bus.emit("chal", last, stage=2, turns=0)              # a new session starts counting again
+                    bus.emit("chal", last, stage=3, turns=0)              # a new session starts counting again
                     bus.emit("download", "not-stored", done=1, total=2)
                     app.screen.synced = 0
                     app.screen.tick()
@@ -387,7 +387,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(panel.border_title, "Stage 3")
                     panel.query_one(".backend", Select).value = "codex"
                     panel.query_one(".effort", Select).value = "high"
-                    for name, value in (("model", "gpt-x"), ("max_turns", "7"), ("budget_usd", "1.5"),
+                    for name, value in (("model", "gpt-6.2-sol"), ("max_turns", "7"), ("budget_usd", "1.5"),
                                         ("max_context", "90000"), ("retries", "2")):
                         panel.query_one(f".{name}", Input).value = value
                     for name, value in (("categories", "web, pwn"), ("min_points", "50"), ("max_points", "400"),
@@ -400,7 +400,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     await pilot.press("ctrl+s")
                     await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
                     want = config.PlayConfig()
-                    want.stages = [*want.stages[1:], config.Stage("codex", "gpt-x", "high", 7, 1.5, 90000, 2)]
+                    want.stages = [*want.stages[1:], config.Stage("codex", "gpt-6.2-sol", "high", 7, 1.5, 90000, 2)]
                     want.filters = config.Filters(["web", "pwn"], 50, 400)
                     want.limits.global_usd, want.limits.concurrency, want.limits.global_tokens = 12.5, 9, 1000
                     want.options.writeup, want.options.writeup_skip, want.options.race = False, ["misc"], True

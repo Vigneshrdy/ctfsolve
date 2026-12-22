@@ -33,9 +33,17 @@ TOOLS = [
 Handler = Callable[[str, dict], Awaitable[str]]
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        log.debug("client went away", exc_info=True)      # normal: a session is killed once its challenge is solved
+
+
 class ToolServer:
     def __init__(self) -> None:
         self._handlers: dict[str, Handler] = {}
+        self._calls: dict[str, set[asyncio.Task]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._http: ThreadingHTTPServer | None = None
 
@@ -63,7 +71,10 @@ class ToolServer:
             do_DELETE = do_GET
 
             def do_POST(self) -> None:
-                handler = outer._handlers.get(self.path.strip("/"))
+                # Codex can only be given the key outside its arguments as a bearer token.
+                bearer = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                key = next((k for k in (self.path.strip("/"), bearer) if k in outer._handlers), "")
+                handler = outer._handlers.get(key)
                 try:
                     size = int(self.headers.get("Content-Length", ""))
                 except ValueError:
@@ -73,13 +84,12 @@ class ToolServer:
                     return self._reply(404 if handler is None else 413)
                 try:
                     msg = json.loads(self.rfile.read(size))
-                    reply = outer._dispatch(handler, msg)
+                    reply = outer._dispatch(key, handler, msg)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     return self._reply(400)
                 self._reply(200, json.dumps(reply).encode()) if reply else self._reply(202)
 
-        self._http = ThreadingHTTPServer(("127.0.0.1", 0), Request)
-        self._http.daemon_threads = True
+        self._http = _Server(("127.0.0.1", 0), Request)
         Thread(target=self._http.serve_forever, args=(0.05,), daemon=True, name="mcp").start()
 
     def stop(self) -> None:
@@ -94,10 +104,25 @@ class ToolServer:
         self._handlers[key] = handler
         return key, f"http://127.0.0.1:{self._http.server_port}/{key}"
 
-    def unregister(self, key: str) -> None:
+    async def unregister(self, key: str) -> None:
+        """Revoke a session: no new calls, and calls still running (a command, a submission waiting) are stopped."""
         self._handlers.pop(key, None)
+        calls = self._calls.pop(key, set())
+        for t in calls:
+            t.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
 
-    def _dispatch(self, handler: Handler, msg: dict) -> dict | None:
+    async def _tracked(self, key: str, handler: Handler, name: str, args: dict) -> str:
+        if key not in self._handlers:       # revoked between the request and this call
+            raise asyncio.CancelledError
+        task, calls = asyncio.current_task(), self._calls.setdefault(key, set())
+        calls.add(task)
+        try:
+            return await handler(name, args)
+        finally:
+            calls.discard(task)
+
+    def _dispatch(self, key: str, handler: Handler, msg: dict) -> dict | None:
         if not isinstance(msg, dict):
             raise ValueError("batches are not supported")
         if "id" not in msg:
@@ -109,17 +134,17 @@ class ToolServer:
         elif method == "tools/list":
             result = {"tools": TOOLS}
         elif method == "tools/call":
-            result = self._call(handler, params)
+            result = self._call(key, handler, params)
         elif method == "ping":
             result = {}
         else:
             return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "unknown method"}}
         return {"jsonrpc": "2.0", "id": msg["id"], "result": result}
 
-    def _call(self, handler: Handler, params: dict) -> dict:
+    def _call(self, key: str, handler: Handler, params: dict) -> dict:
         try:
-            future = asyncio.run_coroutine_threadsafe(handler(params["name"], params.get("arguments") or {}),
-                                                      self._loop)
+            future = asyncio.run_coroutine_threadsafe(
+                self._tracked(key, handler, params["name"], params.get("arguments") or {}), self._loop)
             text, failed = future.result(), False
         except CancelledError:      # the challenge was stopped while this command ran
             text, failed = "stopped", True

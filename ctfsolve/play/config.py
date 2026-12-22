@@ -8,6 +8,8 @@ import tomllib
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from .prices import price
+
 BACKENDS = ("claude", "codex", "opencode")
 EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 TABLES = ("limits", "filters", "options", "look")
@@ -44,6 +46,7 @@ class Filters:
     categories: list[str] = field(default_factory=list)
     min_points: int = 0
     max_points: int = 0            # 0 = no maximum
+    unsolved: bool = False         # do not download challenges that are already solved
 
 
 @dataclass
@@ -82,6 +85,8 @@ class PlayConfig:
     options: Options = field(default_factory=Options)
     look: Look = field(default_factory=Look)
     machines: list[Machine] = field(default_factory=list)
+    # model -> USD per million tokens [input, cache write, cache read, output], for models prices.py does not know
+    prices: dict[str, list[float]] = field(default_factory=dict)
 
     def validate(self) -> "PlayConfig":
         if not self.stages:
@@ -93,6 +98,9 @@ class PlayConfig:
                 raise ConfigError(f"stage {i}: effort must be one of {EFFORTS}")
             if s.max_turns < 1 or s.budget_usd <= 0 or s.max_context < 5_000 or s.retries < 0:
                 raise ConfigError(f"stage {i}: caps must be positive")
+            if price(s.model, self.prices) is None:
+                raise ConfigError(f"stage {i}: no price known for {s.model!r}, so its budget could not be enforced; "
+                                  "add it to [prices] in config.toml")
             if "haiku" in s.model and s.max_context >= 100_000:
                 raise ConfigError(f"stage {i}: keep Haiku prompts under 100000 tokens")
         if not 1 <= self.limits.concurrency <= 64:
@@ -132,6 +140,11 @@ def load(path: Path | None) -> PlayConfig:
             cfg.stages = [_build(Stage, s, f"stages[{i}]") for i, s in enumerate(val)]
         elif key == "machines":
             cfg.machines = [_build(Machine, m, f"machines[{i}]") for i, m in enumerate(val)]
+        elif key == "prices":
+            for model, p in val.items():
+                if not (isinstance(p, list) and len(p) == 4 and all(type(x) in (int, float) and x >= 0 for x in p)):
+                    raise ConfigError(f"prices.{model}: expected [input, cache write, cache read, output]")
+            cfg.prices = val
         elif key in TABLES:
             setattr(cfg, key, _build(type(getattr(cfg, key)), val, key))
         else:
@@ -146,6 +159,8 @@ def dumps(cfg: PlayConfig) -> str:
 
     parts = [table(f"[{key}]", getattr(cfg, key)) for key in TABLES]
     parts += [table(f"[[{key}]]", item) for key in ("stages", "machines") for item in getattr(cfg, key)]
+    if cfg.prices:
+        parts.append("\n".join(["[prices]", *(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in cfg.prices.items()), ""]))
     return "\n".join(parts)
 
 

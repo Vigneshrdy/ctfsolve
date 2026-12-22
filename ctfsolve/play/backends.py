@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import tempfile
@@ -271,17 +272,22 @@ class _TurnBasedSession:
         await self.cli.close()
 
 
+_LIMIT = re.compile(r"(usage|rate)[ _-]?limit|too many requests|insufficient_quota|quota exceeded|\b429\b", re.I)
+
+
 def _is_limit(text: str) -> bool:
-    t = text.lower()
-    return "usage limit" in t or "rate limit" in t or "too many requests" in t
+    return bool(_LIMIT.search(text))
 
 
 class CodexSession(_TurnBasedSession):
-    """`codex exec`. It reports tokens only when a message is finished, so mid-stage only the turn cap applies.
+    """`codex exec`. It reports tokens only when a message is finished (late_usage), so mid-stage only the turn cap
+    applies.
 
     The user's config, skills, apps and rules are off. Codex has no switch for the global AGENTS.md, which stays.
     """
 
+    late_usage = True
+    KEY = "CTFSOLVE_MCP_KEY"
     OFF = ("shell_tool", "unified_exec", "view_image", "apps", "browser_use", "browser_use_external",
            "browser_use_full_cdp_access", "computer_use", "goals", "multi_agent", "image_generation", "plugins",
            "tool_suggest")
@@ -291,19 +297,21 @@ class CodexSession(_TurnBasedSession):
 
     def command(self) -> tuple[list[str], dict[str, str]]:
         system = write_private(self.cli.dir / "system.txt", self.system)
+        base, _, key = self.mcp_url.rpartition("/")     # arguments are visible to other local users, the key is not
         argv = [self.binary, "exec"] + (["resume", self.sid] if self.sid else [])
         argv += ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
         settings = {f"features.{f}": False for f in self.OFF} | {
             "sandbox_mode": "read-only", "approval_policy": "never", "web_search": "disabled",
             "model_instructions_file": str(system), "project_doc_max_bytes": 0, "skills.include_instructions": False,
             "include_permissions_instructions": False, "include_apps_instructions": False,
-            "include_environment_context": False, "mcp_servers.ctf.url": self.mcp_url,
+            "include_environment_context": False, "mcp_servers.ctf.url": base + "/mcp",
+            "mcp_servers.ctf.bearer_token_env_var": self.KEY,
             "mcp_servers.ctf.default_tools_approval_mode": "approve", "mcp_servers.ctf.tool_timeout_sec": 86400}
         if self.stage.effort:
             settings["model_reasoning_effort"] = self.stage.effort
-        for key, value in settings.items():
-            argv += ["-c", f"{key}={json.dumps(value)}"]
-        return argv + (["-m", self.stage.model] if self.stage.model else []) + ["-"], {}
+        for name, value in settings.items():
+            argv += ["-c", f"{name}={json.dumps(value)}"]
+        return argv + (["-m", self.stage.model] if self.stage.model else []) + ["-"], {self.KEY: key}
 
     def parse(self, ev: dict) -> SessionEvent | None:
         kind, item = ev.get("type"), ev.get("item") or {}
@@ -319,8 +327,8 @@ class CodexSession(_TurnBasedSession):
             return Turn(Usage(u.get("input_tokens", 0) - cached - written, written, cached, u.get("output_tokens", 0)),
                         self.stage.model, self.text, "end_turn")
         elif kind in ("turn.failed", "error"):
-            text = str((ev.get("error") or {}).get("message") or ev.get("message") or "")
-            return RateLimited(None, text[:200]) if _is_limit(text) else Failed(text[:300])
+            text = str((ev.get("error") or {}).get("message") or ev.get("message") or "") or json.dumps(ev)
+            return RateLimited(None, text[:200]) if _is_limit(json.dumps(ev)) else Failed(text[:300])
         return None
 
 
@@ -352,8 +360,8 @@ class OpenCodeSession(_TurnBasedSession):
                               t.get("output", 0) + t.get("reasoning", 0)),
                         self.stage.model, self.text, str(part.get("reason", "")))
         elif kind == "error":
-            text = json.dumps(ev.get("error") or part)[:300]
-            return RateLimited(None, text) if _is_limit(text) else Failed(text)
+            text = json.dumps(ev.get("error") or part)
+            return RateLimited(None, text[:300]) if _is_limit(text) else Failed(text[:300])
         return None
 
 

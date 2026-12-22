@@ -42,7 +42,7 @@ class ConnectInfo:
 
 
 class Controller(Protocol):
-    """Events the UI relies on: `chal` stage is 0-based (as in the DB) and turns counts the current solver session;
+    """Events the UI relies on: `chal` stage is as in the DB: 0 is triage, 1 the first model and turns counts the current solver session;
     `usage` values are deltas. `started` is a time.time() value."""
     bus: Bus
     db: DB

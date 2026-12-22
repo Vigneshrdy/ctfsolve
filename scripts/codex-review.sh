@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 phase=$1 base=$2 brief=$3
 model=${CODEX_REVIEW_MODEL:-gpt-6.2-astra}
+mkdir -p review
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git clone -q --no-hardlinks . "$tmp/repo"

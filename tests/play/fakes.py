@@ -39,6 +39,9 @@ class FakePlatform:
     async def is_solved(self, cid):
         return self.chals[cid].solved
 
+    async def attempts(self, cid):
+        return self.chals[cid].attempts
+
     async def score(self):
         return Score("me", sum(c.points for c in self.chals.values() if c.solved), 1)
 
@@ -86,6 +89,7 @@ class FakeSession:
 
     note = "FACTS: tried things"
     usage = Usage(2, 100, 1000, 50)
+    late_usage = False      # like Codex: tokens only with the last request of a message
 
     def __init__(self, stage, system, url, script):
         self.stage, self.system, self.url, self.script = stage, system, url, list(script)
@@ -101,7 +105,8 @@ class FakeSession:
         await self.inbox.put(message)
 
     def _turn(self, text="", stop="tool_use"):
-        return Turn(self.usage, self.stage.model, text, stop)
+        late = self.late_usage and stop == "tool_use"
+        return Turn(Usage() if late else self.usage, self.stage.model, text, stop)
 
     async def events(self):
         while True:

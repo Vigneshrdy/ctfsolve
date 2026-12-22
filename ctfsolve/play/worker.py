@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import time
@@ -30,6 +31,7 @@ IDLE_TURN_LIMIT = 5
 NOTE_CHARS = 1600               # about 400 tokens
 NOTE_TIMEOUT = 90
 NUDGES = 1
+LATE_USAGE_WAIT = 60           # for backends that report tokens only once the message is finished
 
 
 @dataclass(frozen=True)
@@ -64,21 +66,34 @@ def safe_write(work: Path, name: str, data: bytes) -> None:
 
 
 def stage_files(chal: Chal, work: Path) -> None:
-    """Copy attachments into a fresh work directory. A directory that already exists is left as the solver had it."""
-    if work.exists():
-        return
-    tmp = work.with_name(work.name + ".new")
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True, mode=0o755)
+    """Copy attachments to /work: all of them at first, later only new ones. What the solver changed stays."""
     for src in chal.files:
-        dst = tmp / src.name
-        n = 1
-        while dst.exists():
-            dst = tmp / f"{n}_{src.name}"
-            n += 1
-        shutil.copyfile(src, dst)
-        dst.chmod(0o755)
-    os.replace(tmp, work)
+        if src.resolve() != src:            # a link in the download folder could name any file of this machine
+            raise ValueError(f"attachment {src.name} is reached through a link")
+    listing = work.with_name(work.name + ".files")      # next to /work, where the container cannot write
+    done = json.loads(listing.read_text()) if work.exists() and listing.exists() else []
+    work.mkdir(parents=True, exist_ok=True, mode=0o755)
+    root = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for src in chal.files:
+            st = src.stat()
+            key = [str(src), st.st_size, st.st_mtime_ns]
+            if key in done:
+                continue
+            n, name = 0, src.name
+            while True:
+                try:
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755, dir_fd=root)
+                    break
+                except FileExistsError:
+                    n += 1
+                    name = f"{n}_{src.name}"
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+                shutil.copyfileobj(f, out, 1 << 20)
+            done.append(key)
+            listing.write_text(json.dumps(done))
+    finally:
+        os.close(root)
 
 
 class Tools:
@@ -179,13 +194,15 @@ class StageRun:
     """One model session on one challenge."""
 
     def __init__(self, chal: Chal, stage: Stage, stage_no: int, tools: Tools, server: ToolServer, db: DB, bus: Bus,
-                 make_session: Callable[[Stage, str, str], Session], on_usage: Callable[[int, float], str]):
+                 make_session: Callable[[Stage, str, str], Session], on_usage: Callable[[int, float], str],
+                 used: tuple[int, float] = (0, 0.0)):
         self.chal, self.stage, self.stage_no, self.tools = chal, stage, stage_no, tools
         self.server, self.db, self.bus, self.make_session = server, db, bus, make_session
         self.on_usage = on_usage            # (tokens, usd) -> reason to stop, or ""
         self.session: Session | None = None
-        self.turns = 0
-        self.cost = 0.0
+        self.turns, self.cost = used        # already spent on this attempt before an interruption
+        self.total_turns = sum(r["turns"] for r in db.usage(chal.id))
+        self.unreported = False             # requests were made whose tokens we have not been told
         self.last_text = ""
 
     async def hint(self, text: str) -> bool:
@@ -195,12 +212,19 @@ class StageRun:
         return True
 
     async def run(self, first_message: str) -> StageResult:
+        if self.tools.solved.is_set():
+            return StageResult("solved")
+        self._check_caps(0)
+        if self.tools.stop_reason:
+            return self._failed()
         key, url = self.server.register(self.tools)
         self.session = self.make_session(self.stage, prompts.SYSTEM, url)
         solved = asyncio.create_task(self.tools.solved.wait())
         talk = asyncio.create_task(self._talk(first_message))
         try:
             await asyncio.wait({solved, talk}, return_when=asyncio.FIRST_COMPLETED)
+            if self.tools.solved.is_set() and self.unreported:
+                await asyncio.wait({talk}, timeout=LATE_USAGE_WAIT)
             if self.tools.solved.is_set():
                 return StageResult("solved")
             return talk.result()
@@ -208,11 +232,15 @@ class StageRun:
             for t in (solved, talk):
                 t.cancel()
             await asyncio.gather(solved, talk, return_exceptions=True)
-            self.server.unregister(key)
+            await self.server.unregister(key)
             session, self.session = self.session, None
             await session.close()
+            if self.unreported:             # keep the global budget honest: assume the rest of the stage was spent
+                self.db.put("unreported_usd", self.db.get("unreported_usd", 0.0)
+                            + max(0.0, self.stage.budget_usd - self.cost))
 
     async def _talk(self, first_message: str) -> StageResult:
+        self.unreported = getattr(self.session, "late_usage", False)
         await self.session.start(first_message)
         nudges = NUDGES
         asked_at = None                     # when the handoff note was requested
@@ -232,6 +260,8 @@ class StageRun:
                 if self.turns >= self.stage.max_turns + 2:
                     return self._failed()
             elif isinstance(ev, Done):
+                if self.tools.solved.is_set():
+                    return StageResult("solved")
                 if ev.refused:
                     return StageResult("refused", self.note(), "the model declined this challenge")
                 if ev.text:
@@ -242,6 +272,7 @@ class StageRun:
                     self.tools.end("gave up")
                     return self._failed()
                 nudges -= 1
+                self.unreported = getattr(self.session, "late_usage", False)
                 await self.session.send(prompts.NUDGE)
             elif isinstance(ev, RateLimited):
                 return StageResult("limited", self.note(), ev.text or "usage limit", ev.resets_at)
@@ -259,23 +290,30 @@ class StageRun:
     def _account(self, t: Turn) -> None:
         u, s = t.usage, self.stage
         self.turns += 1
-        cost = cost_usd(t.model, u)
+        self.total_turns += 1
+        if getattr(self.session, "late_usage", False):
+            self.unreported = u.total == 0
+        cost = cost_usd(t.model, u, self.tools.cfg.prices)
         self.cost += cost
         self.db.add_usage(self.chal.id, self.stage_no, s.backend, t.model, turns=1, input=u.input,
                           cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
         self.bus.emit("usage", self.chal.id, model=t.model, stage=self.stage_no, input=u.input,
                       cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
-        self.bus.emit("chal", self.chal.id, turns=self.turns)
+        self.bus.emit("chal", self.chal.id, turns=self.total_turns)
         if t.text.strip():
             self.last_text = t.text
             self.bus.emit("log", self.chal.id, text=clean(t.text).strip()[:1000])
         self.tools.turn_done()
+        self._check_caps(u.context)
+        stop = self.on_usage(u.total, cost)
+        if stop:
+            self.tools.end(stop)
+
+    def _check_caps(self, context: int) -> None:
+        s = self.stage
         if self.turns >= s.max_turns:
             self.tools.end(f"turn cap {s.max_turns}")
         elif self.cost >= s.budget_usd * 0.9:       # leave room for the handoff note
             self.tools.end(f"budget cap ${s.budget_usd:.2f}")
-        elif u.context >= s.max_context:
+        elif context >= s.max_context:
             self.tools.end(f"context cap {s.max_context}")
-        stop = self.on_usage(u.total, cost)
-        if stop:
-            self.tools.end(stop)

@@ -141,7 +141,7 @@ class CodexTest(SessionBase):
                                                          "output_tokens": 5}}]
         self.out(1, {"type": "thread.started", "thread_id": "T1"}, *turn("a"))
         self.out(2, *turn("b"))
-        s = CodexSession(Stage("codex", "gpt-x", "low"), "SYSTEM", "http://127.0.0.1:1/k", self.stub())
+        s = CodexSession(Stage("codex", "gpt-x", "low"), "SYSTEM", "http://127.0.0.1:1/secret-path", self.stub())
         await s.start("one")
         got = []
         async with asyncio.timeout(20):
@@ -159,12 +159,21 @@ class CodexTest(SessionBase):
             self.assertIn('sandbox_mode="read-only"', argv)
             self.assertIn("features.shell_tool=false", argv)
             self.assertIn("--ignore-user-config", argv)
+            self.assertNotIn("secret-path", " ".join(argv), "arguments are visible to other local users")
+        self.assertEqual(self.calls()[1]["env"][CodexSession.KEY], "secret-path")
 
     async def test_usage_limit(self):
-        self.out(1, {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}})
-        s = CodexSession(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
-        await s.start("one")
-        self.assertIsInstance((await self.collect(s, 1))[0], RateLimited)
+        codex = [{"message": "You've hit your usage limit."}, {"message": "slow down", "status": 429},
+                 {"code": "rate_limit_exceeded", "message": "later"}]
+        cases = [(CodexSession, {"type": "turn.failed", "error": e}) for e in codex]
+        cases.append((OpenCodeSession, {"type": "error", "error": {"data": {"statusCode": 429}}}))
+        for cls, event in cases:
+            with self.subTest(event=event):
+                (self.home / "calls.jsonl").unlink(missing_ok=True)
+                self.out(1, event)
+                s = cls(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
+                await s.start("one")
+                self.assertIsInstance((await self.collect(s, 1))[0], RateLimited)
 
 
 class OpenCodeTest(SessionBase):
@@ -204,9 +213,37 @@ class ToolServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.to_thread(call_tool, url_a, "run", {"cmd": "x"}), "a:x")
         with self.assertLogs("ctfsolve.play.mcp", "ERROR"):
             self.assertEqual(await asyncio.to_thread(call_tool, url_b, "run", {"cmd": "x"}), "tool error: RuntimeError")
-        self.srv.unregister(key)
+        await self.srv.unregister(key)
         with self.assertRaises(urllib.error.HTTPError):
             await asyncio.to_thread(call_tool, url_a, "run", {"cmd": "x"})
+
+    async def test_key_as_bearer_token(self):
+        async def a(name, args): return "ok"
+        key, url = self.srv.register(a)
+        body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        for token, works in ((key, True), ("x", False), ("", False)):
+            req = urllib.request.Request(url.rpartition("/")[0] + "/mcp", body, {"Authorization": f"Bearer {token}"})
+            if works:
+                self.assertIn(b"submit", await asyncio.to_thread(lambda: urllib.request.urlopen(req).read()))
+            else:
+                with self.assertRaises(urllib.error.HTTPError):
+                    await asyncio.to_thread(urllib.request.urlopen, req)
+
+    async def test_revoking_stops_a_call_that_is_running(self):
+        started, after = asyncio.Event(), []
+
+        async def slow(name, args):
+            started.set()
+            await asyncio.sleep(0.3)
+            after.append("side effect")
+            return "late"
+        key, url = self.srv.register(slow)
+        call = asyncio.create_task(asyncio.to_thread(call_tool, url, "submit", {"flag": "x"}))
+        await started.wait()
+        await self.srv.unregister(key)
+        self.assertEqual(await call, "stopped")
+        await asyncio.sleep(0.4)
+        self.assertEqual(after, [])
 
     async def test_binds_to_loopback_and_survives_junk(self):
         async def a(name, args): return "ok"
@@ -242,7 +279,8 @@ class PriceTest(unittest.TestCase):
 
     def test_haiku_long_prompt_tier_and_unknown_model(self):
         self.assertAlmostEqual(cost_usd("claude-haiku-5-5", Usage(100_001, 0, 0, 0)), 5 * 0.0100001)
-        self.assertEqual(cost_usd("gpt-x", Usage(1, 1, 1, 1)), 0.0)
+        self.assertAlmostEqual(cost_usd("openai/gpt-6-luna", Usage(1_000_000, 0, 0, 1_000_000)), 0.6)
+        self.assertAlmostEqual(cost_usd("mine", Usage(10**6, 10**6, 10**6, 10**6), {"mine": [1, 2, 3, 4]}), 10)
 
 
 if __name__ == "__main__":

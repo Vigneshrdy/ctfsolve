@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 from contextvars import ContextVar
@@ -41,6 +42,7 @@ from ctfdl.core import EventEmitter, ExportConfig
 from ctfdl.rendering.context import TemplateEngineContext
 from slugify import slugify
 
+from .box import MIN_FREE, public_address
 from .types import Chal, Score, Submit, SubmitResult
 
 log = logging.getLogger(__name__)
@@ -107,15 +109,17 @@ class _Feed:
 class CTFPlatform:
     detail_refresh = 300.0     # seconds after which a challenge's details are read again (new hints, files)
     submit_timeout = 20.0
+    max_file = 4 * 1024 ** 3   # bytes; a larger attachment counts as missing
 
     def __init__(self, url: str, *, token: str | None = None, username: str | None = None,
-                 password: str | None = None, bus=None, filters=None):
+                 password: str | None = None, bus=None, filters=None, local_lab: bool = False):
         if "@" in urlsplit(url if "//" in url else f"//{url}").netloc:
             raise ValueError("put credentials in token/username/password, not in the URL")
         self.base_url = url.rstrip("/")
         self.bus = bus
         self._token, self._username, self._password = token, username, password
         self._filters = filters
+        self._local_lab = local_lab
         self._client = None
         self._plain: httpx.AsyncClient | None = None   # no login: the only client that talks to other hosts
         self._dest: Path | None = None
@@ -216,6 +220,12 @@ class CTFPlatform:
                 return Score(row.name, row.score, row.rank)
         return Score(self._username or "")
 
+    async def attempts(self, chal_id: str) -> int | None:
+        self._connected()
+        if not self._is_ctfd:
+            return None
+        return int((await self._get(Endpoints.Challenges.detail(str(chal_id)))).get("attempts") or 0)
+
     async def _list(self) -> dict[str, dict | Challenge]:
         """One request: every visible challenge, as raw JSON on CTFd and as ctfbridge's model elsewhere."""
         if self._is_ctfd:
@@ -304,9 +314,10 @@ class CTFPlatform:
         cores = []
         for cid in sorted(ids, key=lambda i: (len(i), i)):   # stable, so equal names keep their folder on a rerun
             entry = self._index[cid]
-            if (path := self._dest / engine.render_path("default", entry.core)) in used:
-                entry.core.name = f"{entry.core.name} {cid}"
-                path = self._dest / engine.render_path("default", entry.core)
+            path, title, n = self._dest / engine.render_path("default", entry.core), entry.core.name, 1
+            while path in used:
+                entry.core.name = f"{title} {cid}" + (f" {n}" if n > 1 else "")
+                path, n = self._dest / engine.render_path("default", entry.core), n + 1
             if not path.resolve().is_relative_to(self._dest):   # a symlink planted in the tree
                 log.warning("challenge %s: folder leads outside the download directory, not downloaded", cid)
                 continue
@@ -345,7 +356,7 @@ class CTFPlatform:
             path = entry.chal.dir / "files" / att.name
             url = att.download_info.url or ""
             source = urlsplit(url).path   # CTFd signs the query anew on every request
-            have = path.is_file() and not path.is_symlink() and self._got.get(path, source) == source
+            have = path.is_file() and path.resolve() == path and self._got.get(path, source) == source
             if have or (att.download_info.type == DownloadType.HTTP and await self._fetch(url, path)):
                 self._got[path] = source
                 files.append(path)
@@ -356,7 +367,7 @@ class CTFPlatform:
     async def _fetch(self, url: str, path: Path) -> bool:
         """Download one attachment; the login goes only to the platform's own origin, at every redirect."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.parent.resolve().is_relative_to(self._dest):
+        if path.parent.resolve() != path.parent:          # a link planted in the tree
             return False
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".part-")
         try:
@@ -367,7 +378,7 @@ class CTFPlatform:
             os.chmod(tmp, 0o644)
             os.replace(tmp, path)
             return True
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError, PlatformError) as e:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, PlatformError) as e:
             log.warning("attachment %s failed: %s", path.name, type(e).__name__)   # str(e) may hold a signed URL
             return False
         finally:
@@ -378,10 +389,17 @@ class CTFPlatform:
         for _ in range(6):
             if urlsplit(url).scheme not in ("http", "https"):
                 break
-            client = self._client._http if _origin(url) == _origin(self.base_url) else self._plain
-            async with client.stream("GET", url, follow_redirects=False) as r:
-                if r.next_request:
-                    url = str(r.next_request.url)
+            client, target, more = self._client._http, httpx.URL(url), {}
+            if _origin(url) != _origin(self.base_url):
+                # This machine makes the request, so a challenge must not be able to name its private neighbours. The
+                # checked address is the one connected to; the name stays in the Host header and the TLS handshake.
+                ip = await asyncio.to_thread(public_address, target.host, self._local_lab)
+                client = self._plain
+                more = {"headers": {"Host": target.netloc.decode()}, "extensions": {"sni_hostname": target.host}}
+                target = target.copy_with(host=ip)
+            async with client.stream("GET", target, follow_redirects=False, **more) as r:
+                if r.has_redirect_location:
+                    url = urljoin(url, r.headers["location"])
                     if _to_login(r):
                         break
                     continue
@@ -389,6 +407,8 @@ class CTFPlatform:
                     break
                 async for chunk in r.aiter_bytes(1 << 20):
                     out.write(chunk)
+                    if out.tell() > self.max_file or shutil.disk_usage(self._dest).free < MIN_FREE:
+                        raise PlatformError("attachment too large")
                 return "text/html" in r.headers.get("content-type", "")
         raise PlatformError("attachment not available")
 
