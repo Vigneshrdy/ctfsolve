@@ -6,7 +6,9 @@ import json
 import os
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
+from ipaddress import ip_address, ip_network
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .prices import price
 
@@ -65,11 +67,32 @@ class Look:
     accent: str = "#7dd3fc"
 
 
+TAILNET = (ip_network("100.64.0.0/10"), ip_network("fd7a:115c:a1e0::/48"))
+
+
+def tailnet_address(netloc: str) -> tuple[str, int]:
+    """`ip:port` as (ip, port); only loopback and tailnet addresses."""
+    host, _, port = netloc.rpartition(":")
+    try:
+        ip, number = ip_address(host.strip("[]")), int(port)
+    except ValueError:
+        raise ValueError("a worker address must be <ip>:<port>") from None
+    if not (ip.is_loopback or any(ip in net for net in TAILNET)):
+        raise ValueError(f"{ip} is not a loopback or tailnet address")
+    return str(ip), number
+
+
 @dataclass
 class Machine:
     name: str = ""
     url: str = ""                  # http://<tailnet-ip>:<port>
     concurrency: int = 1
+
+    def address(self) -> tuple[str, int]:
+        parts = urlsplit(self.url)
+        if parts.scheme != "http" or parts.username is not None or parts.path not in ("", "/") or parts.query:
+            raise ValueError("a worker URL must be http://<tailnet-ip>:<port>")
+        return tailnet_address(parts.netloc)
 
 
 def _stages() -> list[Stage]:
@@ -109,6 +132,11 @@ class PlayConfig:
             raise ConfigError("every machine needs its own name")
         if any(not 1 <= m.concurrency <= 64 for m in self.machines):
             raise ConfigError("a machine's concurrency must be 1..64")
+        for m in self.machines:
+            try:
+                m.address()
+            except ValueError as e:
+                raise ConfigError(f"machine {m.name}: {e}") from None
         if not (0 if self.machines else 1) <= self.limits.concurrency <= 64:      # 0: only the machines work
             raise ConfigError("concurrency must be 1..64")
         if self.options.submit != "orchestrator":

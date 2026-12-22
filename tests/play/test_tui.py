@@ -91,7 +91,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
 
     async def ready(self, pilot):
         await self.until(pilot, lambda: isinstance(pilot.app.screen, tui.Dashboard)
-                         and pilot.app.screen.query_one(DataTable).row_count)
+                         and any(t.row_count for t in pilot.app.screen.query(DataTable)))
 
     async def until(self, pilot, check):
         for _ in range(100):
@@ -349,6 +349,77 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             self.assertLess(time.perf_counter() - start, 1.5)
             self.assertNotEqual(board.selected(), before)
 
+    @staticmethod
+    def seen(app):
+        """The text on the screen, line by line."""
+        return ["".join(s.text for s in line) for line in app.screen._compositor.render_strips()]
+
+    async def test_each_active_solver_has_a_moving_lane(self):
+        for level, moves in (("full", True), ("none", False)):
+            app = self.app(items=chals(20))
+            app.animation_level = level
+            with self.subTest(level), mock.patch.object(tui, "TICK", 60), mock.patch.object(tui, "SYNC", 60):
+                async with app.run_test(size=LARGE) as pilot:
+                    await self.ready(pilot)
+                    bus, board = self.fakes[-1].bus, app.screen
+                    for n in (1, 6, 18):
+                        for i in range(n):
+                            bus.emit("chal", f"c{i}", status="solving", model="m", turns=1)
+                        board.tick()
+                        await pilot.pause(0.1)
+                        self.assertEqual(len(board.query(tui.SolverLane)), min(n, tui.MAX_LANES))
+                    await pilot.pause(0.5)                       # entrances are over
+                    lane = board.lane_widgets["c0"]
+                    frames = set()
+                    for _ in range(6):
+                        frames.add(str(lane.render()))
+                        await pilot.pause(0.12)
+                    self.assertEqual(len(frames) > 1, moves)
+
+    async def test_every_captured_flag_is_announced(self):
+        for size in (SMALL, LARGE):
+            app = self.app()
+            with self.subTest(size=size), mock.patch.multiple(tui, CELEBRATE=0.4, CELEBRATE_BURST=0.4):
+                async with app.run_test(size=size) as pilot:
+                    await self.ready(pilot)
+                    for i in range(2):
+                        self.fakes[-1].bus.emit("solved", f"c{i}", model="m", points=100 + i)
+                    for i in range(2):
+                        await self.until(pilot, lambda: any(
+                            "FLAG CAPTURED" in line and f"Challenge {i}" in line for line in self.seen(app)))
+
+    async def test_header_shows_every_budget(self):
+        for size in (SMALL, LARGE):
+            for usd, tokens in ((0, 0), (10, 0), (0, 1000), (10, 1000)):
+                cfg = config.PlayConfig()
+                cfg.limits.global_usd, cfg.limits.global_tokens = usd, tokens
+                app = self.app(cfg=cfg)
+                with self.subTest(size=size, usd=usd, tokens=tokens):
+                    async with app.run_test(size=size) as pilot:
+                        await self.ready(pilot)
+                        self.fakes[-1].bus.emit("usage", "c0", input=900, cost=2.0)
+                        app.screen.tick()
+                        await pilot.pause(0.2)
+                        head = "".join(self.seen(app)[:4])
+                        self.assertEqual(("20%" in head, "90%" in head, "no limit" in head),
+                                         (bool(usd), bool(tokens), not usd and not tokens))
+
+    async def test_usage_still_queued_is_not_counted_twice(self):
+        app = self.app()
+        with mock.patch.object(tui, "BATCH", 10), mock.patch.object(tui, "TICK", 60):
+            async with app.run_test(size=LARGE) as pilot:
+                await self.ready(pilot)
+                fake, board = self.fakes[-1], app.screen
+                for i in range(25):
+                    fake.db.add_usage("c0", 1, "claude", "m", turns=1, input=10, cache_write=0, cache_read=0, output=0,
+                                      cost=0.5)
+                    fake.bus.emit("usage", "c0", input=10, cost=0.5)
+                for _ in range(4):
+                    board.synced = 0                             # every redraw reads the database as well
+                    board.tick()
+                    self.assertLessEqual(board.tokens, 250)
+                self.assertEqual((board.tokens, board.rows["c0"].tokens, board.cost), (250, 250, 12.5))
+
     async def test_small_screen_switches_between_table_and_log(self):
         app = self.app()
         async with app.run_test(size=SMALL) as pilot:
@@ -408,6 +479,34 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(config.load(self.path), want)
                     self.assertEqual(self.fakes[-1].cfg, want)
                     self.assertEqual((app.theme, app.accent), ("nord|#ff8800", "#ff8800"))
+
+    async def test_worker_machines_are_edited_on_a_small_screen(self):
+        cfg = config.PlayConfig(machines=[config.Machine("old", "http://100.64.0.2:1", 2)])
+        app = self.app(cfg=cfg)
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            await pilot.press("c")
+            await pilot.pause(0.4)
+            screen = app.screen
+            screen.query_one(".remove-machine", Button).press()
+            await pilot.pause()
+            screen.query_one("#add-machine", Button).press()
+            await pilot.pause()
+            for name, value in (("name", "omen"), ("url", "http://example.com:7799"), ("concurrency", "3")):
+                box = screen.query_one(f".machine-{name}", Input)
+                box.focus()
+                await pilot.pause(0.1)
+                self.assertTrue(screen.region.contains_region(box.region) and box.region.width > 3, name)
+                box.value = ""
+                await pilot.press(*value)
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+            self.assertIs(app.screen, screen)                    # not a private address
+            self.assertTrue(self.message(app))
+            screen.query_one(".machine-url", Input).value = "http://100.64.0.3:7799"
+            await pilot.press("ctrl+s")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
+            self.assertEqual(config.load(self.path).machines, [config.Machine("omen", "http://100.64.0.3:7799", 3)])
 
     async def test_settings_reject_bad_values(self):
         app = self.app()

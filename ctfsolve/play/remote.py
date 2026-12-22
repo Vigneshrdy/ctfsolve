@@ -28,7 +28,6 @@ from contextlib import aclosing, suppress
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler
 from importlib.metadata import version
-from ipaddress import ip_address, ip_network
 from pathlib import Path
 from socketserver import TCPServer
 from threading import Lock, Thread
@@ -41,7 +40,7 @@ import httpx
 from . import box as box_mod
 from .backends import SESSIONS, Session, Usage
 from .bus import Bus, Event
-from .config import ConfigError, Limits, Machine, PlayConfig, Stage, _build
+from .config import ConfigError, Limits, Machine, PlayConfig, Stage, _build, tailnet_address
 from .db import DB, sha
 from .engine import folder
 from .gate import GateResult
@@ -57,7 +56,6 @@ log = logging.getLogger(__name__)
 PROTOCOL = "ctfsolve-worker-1"
 KEY_ENV = "CTFSOLVE_WORKER_KEY"
 MIN_KEY = 32
-TAILNET = (ip_network("100.64.0.0/10"), ip_network("fd7a:115c:a1e0::/48"))
 WINDOW = 120                    # seconds a request's clock may differ from the worker's
 BEAT = 3                        # seconds between signs of life, in both directions
 GRACE = 20                      # seconds without one before either side gives the other up
@@ -90,18 +88,6 @@ def _checked(key: str) -> str:
     if len(key) < MIN_KEY:
         raise ValueError(f"the worker key must have at least {MIN_KEY} characters; set it in ${KEY_ENV}")
     return key
-
-
-def _address(netloc: str) -> tuple[str, int]:
-    """`ip:port` as (ip, port); only loopback and tailnet addresses."""
-    host, _, port = netloc.rpartition(":")
-    try:
-        ip, number = ip_address(host.strip("[]")), int(port)
-    except ValueError:
-        raise ValueError("a worker address must be <ip>:<port>") from None
-    if not (ip.is_loopback or any(ip in net for net in TAILNET)):
-        raise ValueError(f"{ip} is not a loopback or tailnet address")
-    return str(ip), number
 
 
 def _mac(key: str, *parts: str | bytes) -> str:
@@ -266,7 +252,7 @@ class WorkerNode:
 
     def __init__(self, bind: str, key: str, *, concurrency: int, make_box: Callable[[Chal, Path, list[Service]], Box],
                  make_session: Callable[[Stage, str, str], Session], parse_services: Callable, state_dir: Path):
-        self.address, self._key = _address(bind), _checked(key)
+        self.address, self._key = tailnet_address(bind), _checked(key)
         self.concurrency = concurrency
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
         self.state_dir = Path(state_dir).resolve()
@@ -662,10 +648,7 @@ class RemoteMachine:
 
     def __init__(self, machine: Machine, key: str, *, db: DB, bus: Bus, gate, state: Path,
                  platform_url: str = ""):
-        parts = urlsplit(machine.url)
-        if parts.scheme != "http" or parts.username is not None or parts.path not in ("", "/") or parts.query:
-            raise ValueError("a worker URL must be http://<tailnet-ip>:<port>")
-        ip, port = _address(parts.netloc)
+        ip, port = machine.address()
         self.machine, self._key = machine, _checked(key)
         self.db, self.bus, self.gate, self.state = db, bus, gate, Path(state)
         self.platform_url = platform_url
