@@ -1,0 +1,191 @@
+"""`ctfsolve play`: read arguments, wire the parts together, run the TUI or headless."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import logging
+import os
+import re
+import signal
+import sys
+import time
+from functools import partial
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import backends
+from .box import DockerBox, cleanup, parse_services
+from .bus import Bus, Event
+from .config import ConfigError, PlayConfig, load
+from .control import ConnectError, ConnectInfo
+from .engine import Engine
+from .gate import Gate
+from .platform import CTFPlatform
+from .shape import clean
+from .windows import Windows
+
+
+def add_parser(sub) -> None:
+    p = sub.add_parser("play", help="download, solve and submit a whole event on its own")
+    p.add_argument("url", nargs="?", help="event URL")
+    p.add_argument("--username", help="log in with a password (from $CTF_PASSWORD or a prompt) instead of a token")
+    p.add_argument("--rules-allow-ai", action="store_true", help="confirm that this event's rules allow AI agents")
+    p.add_argument("--out", type=Path, help="event folder (default: runs/<host>)")
+    p.add_argument("--config", type=Path, default=Path("config.toml"))
+    p.add_argument("--resume", action="store_true", help="continue the run stored in the event folder")
+    p.add_argument("--headless", action="store_true", help="no interface, plain log lines")
+    p.add_argument("--until-done", action="store_true", help="headless: exit when no work is left")
+    p.add_argument("--local-lab", action="store_true", help="allow private addresses as challenge services")
+    p.add_argument("--concurrency", type=int)
+    p.add_argument("--budget", type=float, help="global budget in list-price dollars, 0 = none")
+    p.add_argument("--category", action="append", help="only this category (repeatable)")
+    p.add_argument("--min-points", type=int)
+    p.add_argument("--max-points", type=int)
+    p.add_argument("--stages", type=int, help="use only the first N stages")
+
+
+def configure(args) -> PlayConfig:
+    cfg = load(args.config)
+    for value, section, key in ((args.concurrency, cfg.limits, "concurrency"), (args.budget, cfg.limits, "global_usd"),
+                                (args.category, cfg.filters, "categories"),
+                                (args.min_points, cfg.filters, "min_points"),
+                                (args.max_points, cfg.filters, "max_points")):
+        if value is not None:
+            setattr(section, key, value)
+    if args.local_lab:
+        cfg.options.local_lab = True
+    if args.stages:
+        cfg.stages = cfg.stages[:args.stages]
+    return cfg.validate()
+
+
+def event_folder(url: str) -> Path:
+    parts = urlsplit(url)
+    return Path("runs") / (re.sub(r"[^A-Za-z0-9.-]", "_", parts.netloc.rpartition("@")[2]) or "event")
+
+
+def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
+          windows: bool) -> Engine:
+    root = (out or event_folder(info.url)).resolve()
+    bus = Bus()
+    platform = CTFPlatform(info.url, token=info.token, username=info.username, password=info.password, bus=bus,
+                           filters=cfg.filters)
+    holder: dict[str, Windows] = {}
+
+    def make_box(chal, work, services):
+        return DockerBox(chal.id, work, services, chal.category, run_id=engine.run_id)
+
+    engine = Engine(
+        root, cfg, platform, bus=bus, resume=resume, config_path=config_path, cleanup=cleanup, make_gate=Gate,
+        make_box=make_box,
+        make_session=lambda stage, system, url: backends.SESSIONS[stage.backend](stage, system, url),
+        parse_services=lambda c: parse_services(c, platform_url=info.url, local_lab=cfg.options.local_lab),
+        attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None)
+    if windows:
+        holder["w"] = Windows(engine.state / "live", engine.run_id, bus)
+        stop = engine.stop
+
+        async def stop_all() -> None:
+            await stop()
+            holder["w"].stop()
+        engine.stop = stop_all
+    return engine
+
+
+def log_line(engine: Engine, ev: Event) -> None:
+    d, name = ev.data, ""
+    if ev.chal_id:
+        chal = engine.db.chal(ev.chal_id)
+        name = f"[{chal.category}/{chal.name}] " if chal else f"[{ev.chal_id}] "
+    text = {
+        "chal": lambda: d.get("status") and " ".join(str(d[k]) for k in ("status", "model", "reason") if d.get(k)),
+        "run": lambda: f"$ {d['cmd'][:120]!r} exit={d['exit_code']} bytes={d['chars']}",
+        "submit": lambda: f"submit {d.get('masked', '')}: {d.get('status', '')}",
+        "solved": lambda: "SOLVED",
+        "notice": lambda: f"{d.get('level', 'info').upper()}: {d.get('text', '')}",
+        "score": lambda: f"score {d.get('score')} rank {d.get('rank')}",
+        "download": lambda: f"download {d.get('done', '')}/{d.get('total', '')} {d.get('name', '')}",
+        "log": lambda: d.get("text", "")[:200],
+    }.get(ev.kind, lambda: "")()
+    if text:
+        print(time.strftime("%H:%M:%S"), clean(name + text).replace("\n", " "), flush=True)
+
+
+def summary(engine: Engine) -> str:
+    rows = engine.db.usage()
+    chals = engine.db.chals()
+    states: dict[str, int] = {}
+    for c in chals:
+        s = engine.db.state(c.id)["status"]
+        states[s] = states.get(s, 0) + 1
+    # Counts only challenges this run solved: a correct answer to one of its own submissions.
+    won = sum(any(s["status"] == "correct" for s in engine.db.submissions(c.id)) for c in chals)
+    lines = ["", f"solved by this run: {won}   states: " + ", ".join(f"{k}={v}" for k, v in sorted(states.items())),
+             f"{'stage/model':34}{'turns':>7}{'input':>10}{'cache wr':>10}{'cache rd':>11}{'output':>9}{'cost $':>9}"]
+    by: dict[tuple, list] = {}
+    for r in rows:
+        t = by.setdefault((r["stage"], r["model"]), [0, 0, 0, 0, 0, 0.0])
+        for i, k in enumerate(("turns", "input", "cache_write", "cache_read", "output", "cost")):
+            t[i] += r[k]
+    for (stage, model), t in sorted(by.items()):
+        lines.append(f"{str(stage) + ' ' + model:34}{t[0]:7}{t[1]:10}{t[2]:10}{t[3]:11}{t[4]:9}{t[5]:9.4f}")
+    tokens, usd = engine.spent()
+    lines.append(f"total tokens {tokens}, list-price equivalent ${usd:.4f}")
+    if won:
+        lines.append(f"per solve, failed challenges included: {tokens // won} tokens, ${usd / won:.4f}")
+    return "\n".join(lines)
+
+
+async def headless(engine: Engine, until_done: bool) -> int:
+    engine.bus.subscribe(partial(log_line, engine))
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, done.set)
+    try:
+        await engine.start()
+        waits = [asyncio.create_task(done.wait())]
+        if until_done:
+            waits.append(asyncio.create_task(engine.idle.wait()))
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        for w in waits:
+            w.cancel()
+    finally:
+        await engine.stop()
+        print(summary(engine))
+        engine.db.close()
+    return 0
+
+
+def main(args) -> int:
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        cfg = configure(args)
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    password = os.environ.get("CTF_PASSWORD", "") if args.username else ""
+    info = ConnectInfo(url=args.url or "", token="" if args.username else os.environ.get("CTF_TOKEN", ""),
+                       username=args.username or "", password=password, rules_ok=args.rules_allow_ai)
+    make = partial(build, out=args.out, config_path=args.config, resume=args.resume, windows=not args.headless)
+    if not args.headless:
+        from .tui import PlayApp
+        PlayApp(lambda i, c: make(i, c), cfg, args.config, info).run()
+        return 0
+    if not info.url or not info.rules_ok:
+        print("error: --headless needs a URL and --rules-allow-ai", file=sys.stderr)
+        return 2
+    if args.username and not info.password:
+        info.password = getpass.getpass("Password: ")
+    elif not args.username and not info.token:
+        info.token = getpass.getpass("Token: ")
+    if problem := info.problem():
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    try:
+        return asyncio.run(headless(make(info, cfg), args.until_done))
+    except ConnectError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1

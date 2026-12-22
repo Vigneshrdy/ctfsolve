@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "lab43",
   "version": "1.0.0",
-  "frozen_at": "2026-12-21",
+  "frozen_at": "2026-12-22",
   "challenges": [
     {
       "id": "lab-01",
@@ -573,7 +573,7 @@
   "harness": {
     "bench.py": "75ea9663cc50991d2e256f1577db8934f8169854ff073bb93fe2d859e6af52a5",
     "ctfsolve/__init__.py": "832580b49e7a1a1432ef2c7efde3a44fd619ee32bb95476295117d3c3b2472e3",
-    "ctfsolve/__main__.py": "5379459a751666eec7703638cc49dd3b8eb26a993baed4fe1b2e7e3a374b7db7",
+    "ctfsolve/__main__.py": "475f4edebf841ef31bd4c6a3125f054a9c050349f884908851becd661c310bec",
     "ctfsolve/adapter.py": "2061e935bd714d102f010acff5231964ae706aaf67fbc9be503aedfb256c62c9",
     "ctfsolve/archives.py": "e91695f4c2f8327a08f99b2960fe8da612adf6fbde9774e8b422c40eb1eab3df",
     "ctfsolve/audit.py": "50d77fec348f23d160426a800fda02a9c7e3e96b7a9ab1bde06fea556be57282",

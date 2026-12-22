@@ -39,3 +39,7 @@ fixtures/evaluator/
 
 # packaging
 *.egg-info/
+
+# play: event folders and personal settings
+runs/
+/config.toml

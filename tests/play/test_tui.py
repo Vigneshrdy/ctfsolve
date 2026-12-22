@@ -1,0 +1,489 @@
+"""TUI against a fake controller. Set TUI_SHOTS=<dir> to also write SVG screenshots."""
+
+import asyncio
+import contextlib
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from textual.widgets import Button, Checkbox, Collapsible, DataTable, Input, Select, Static
+
+from ctfsolve.play import config, tui
+from ctfsolve.play.bus import Bus, Event
+from ctfsolve.play.control import ConnectError, ConnectInfo
+from ctfsolve.play.db import DB
+from ctfsolve.play.types import Chal, Status
+
+SMALL, LARGE = (80, 24), (160, 50)
+SECRET = "ctfd_s3cr3t_value"
+INFO = ConnectInfo("https://play.example.com", token=SECRET, rules_ok=True)
+EVIL = "[red]x[/red] [@click=app.quit]pwn[/] \x1b[31mred\x1b[0m\x1b]0;title\x07 \u202eab\x00[/nope]"
+
+
+class Fake:
+    def __init__(self, info, cfg, path, error=None, chals=()):
+        self.info, self.cfg, self.error, self.calls = info, cfg, error, []
+        self.bus, self.db, self.started, self.is_paused = Bus(), DB(path), time.time() - 754, False
+        self.attach = None
+        for c in chals:
+            self.db.put_chal(c)
+
+    async def start(self):
+        if self.error:
+            raise self.error
+
+    async def stop(self):
+        self.calls.append(("stop",))
+
+    def paused(self):
+        return self.is_paused
+
+    async def pause(self, on):
+        self.is_paused = on
+        self.calls.append(("pause", on))
+
+    async def set_config(self, cfg):
+        self.cfg = cfg
+        config.save(cfg, self.config_path)
+
+    def worker_attach(self, cid):
+        self.calls.append(("window", cid))
+        return self.attach
+
+
+def _method(name):
+    async def call(self, *args):
+        self.calls.append((name, *args))
+        return f"{name} done"
+    return call
+
+
+for _name in ("skip", "retry", "race", "hint", "submit"):
+    setattr(Fake, _name, _method(_name))
+
+
+def chals(n=3):
+    cats = ("web", "crypto", "pwn", "forensics", "rev")
+    return [Chal(f"c{i}", f"Challenge {i}", cats[i % 5], 100 + i) for i in range(n)]
+
+
+class TuiTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.dir / "config.toml"
+        self.fakes = []
+
+    async def asyncSetUp(self):
+        asyncio.get_running_loop().set_debug(False)      # its slow-callback warnings drown the results
+
+    def app(self, prefill=INFO, items=None, error=None, cfg=None):
+        def make(info, cfg):
+            fake = Fake(info, cfg, self.dir / f"s{len(self.fakes)}.sqlite", error, chals() if items is None else items)
+            fake.config_path = self.path
+            self.addCleanup(fake.db.close)
+            self.fakes.append(fake)
+            return fake
+        return tui.PlayApp(make, cfg or config.PlayConfig(), self.path, prefill)
+
+    async def ready(self, pilot):
+        await self.until(pilot, lambda: isinstance(pilot.app.screen, tui.Dashboard)
+                         and pilot.app.screen.query_one(DataTable).row_count)
+
+    async def until(self, pilot, check):
+        for _ in range(100):
+            if check():
+                return
+            await pilot.pause(0.03)
+        self.fail("condition not reached")
+
+    @staticmethod
+    def order(app):
+        table = app.screen.query_one(DataTable)
+        return [table.coordinate_to_cell_key((i, 0)).row_key.value for i in range(table.row_count)]
+
+    @staticmethod
+    def cell(app, cid, column):
+        return app.screen.query_one(DataTable).get_cell(cid, column)
+
+    @staticmethod
+    def message(app):
+        return str(app.screen.query_one("#error", Static).render())
+
+    # connect ------------------------------------------------------------------------------
+
+    async def test_connect_validates_masks_and_forgets_secrets(self):
+        for size in (SMALL, LARGE):
+            app = self.app(prefill=None)
+            before = len(self.fakes)
+            with self.subTest(size=size):
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    screen = app.screen
+                    self.assertIsInstance(screen, tui.ConnectScreen)
+                    self.assertTrue(screen.query_one("#advanced", Collapsible).collapsed)
+                    self.assertTrue(screen.query_one("#token", Input).password)
+                    self.assertTrue(screen.query_one("#password", Input).password)
+                    go = screen.query_one("#go", Button)
+                    for field, value, expected in (("url", "play.example.com", "event URL"),
+                                                   ("url", "https://play.example.com", "token, or a username"),
+                                                   ("username", "me", "token, or a username"),
+                                                   ("token", SECRET, "rules allow AI")):
+                        screen.query_one(f"#{field}", Input).value = value
+                        go.press()
+                        await pilot.pause()
+                        self.assertIn(expected, self.message(app))
+                    self.assertNotIn(SECRET, app.export_screenshot())
+                    self.assertEqual(len(self.fakes), before)
+                    screen.query_one("#rules", Checkbox).value = True
+                    screen.query_one("#concurrency", Input).value = "0"
+                    go.press()
+                    await pilot.pause()
+                    self.assertIn("concurrency must be", self.message(app))
+                    screen.query_one("#concurrency", Input).value = "3"
+                    boxes = list(screen.query(Input))
+                    go.press()
+                    await self.ready(pilot)
+                    self.assertEqual(self.fakes[-1].info.token, SECRET)
+                    self.assertEqual(self.fakes[-1].cfg.limits.concurrency, 3)
+                    self.assertEqual([b.value for b in boxes], [""] * len(boxes))
+                    self.assertFalse(screen.is_attached)
+                    self.assertFalse(self.path.exists())
+
+    async def test_connect_error_is_shown_without_secrets(self):
+        self.assertNotIn(SECRET, repr(ConnectInfo("u", SECRET, "n", SECRET)))
+        for error, expected in ((ConnectError(f"login refused for {SECRET}"), "login refused for ***"),
+                                (RuntimeError(SECRET), "Could not connect (RuntimeError)")):
+            app = self.app(error=error)
+            with self.subTest(error=type(error)), self.assertLogs(level="ERROR") as logs:
+                tui.log.error("marker")
+                async with app.run_test(size=SMALL) as pilot:
+                    await self.until(pilot, lambda: isinstance(app.screen, tui.ConnectScreen))
+                    await pilot.pause()
+                    self.assertEqual(self.message(app), expected)
+                    self.assertIn(("stop",), self.fakes[-1].calls)
+            self.assertNotIn(SECRET, "".join(logs.output))
+
+    # dashboard ---------------------------------------------------------------------------------
+
+    async def test_rows_update_in_place_and_active_come_first(self):
+        for size in (SMALL, LARGE):
+            app = self.app()
+            with self.subTest(size=size):
+                async with app.run_test(size=size) as pilot:
+                    await self.ready(pilot)
+                    bus, table = self.fakes[-1].bus, app.screen.query_one(DataTable)
+                    first = app.screen.selected()
+                    last = self.order(app)[-1]
+                    self.fakes[-1].db.set(last, status=Status.SOLVING)
+                    bus.emit("chal", last, status="solving", stage=1, model="claude-sonnet-5-6", turns=4)
+                    bus.emit("usage", last, model="m", stage=1, input=1000, cache_write=0, cache_read=500, output=0,
+                             cost=0.25)
+                    bus.emit("run", last, cmd="ls -la", exit_code=0, chars=9, preview="total 0")
+                    app.screen.tick()
+                    self.assertEqual(self.order(app)[0], last)
+                    self.assertEqual(table.row_count, 3)
+                    self.assertEqual(app.screen.selected(), first)       # the cursor follows the challenge
+                    self.assertIn("▶ solving", self.cell(app, last, "Status").plain)
+                    self.assertIn("S2 sonnet", self.cell(app, last, "Stage/model").plain)
+                    self.assertEqual(self.cell(app, last, "Turns").plain, "4")
+                    self.assertEqual(self.cell(app, last, "Tokens").plain, "1.5k")
+                    self.assertIn("$ ls", self.cell(app, last, "Action").plain)
+                    self.assertEqual((app.screen.tokens, app.screen.cost), (1500, 0.25))
+                    self.fakes[-1].db.add_usage(last, 0, "claude", "m", turns=15, input=10, cache_write=0,
+                                                cache_read=0, output=0, cost=0.1)
+                    bus.emit("chal", last, stage=2, turns=0)              # a new session starts counting again
+                    bus.emit("download", "not-stored", done=1, total=2)
+                    app.screen.synced = 0
+                    app.screen.tick()
+                    self.assertEqual(self.cell(app, last, "Turns").plain, "0")
+                    self.assertEqual((app.screen.tokens, table.row_count), (1500, 3))
+
+    async def test_solved_is_highlighted_briefly(self):
+        app = self.app()
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            self.fakes[-1].db.set("c1", status=Status.SOLVED)
+            self.fakes[-1].bus.emit("solved", "c1", by="gate", model="haiku", points=101)
+            app.screen.tick()
+            self.assertIn(f"on {tui.GOOD}", str(self.cell(app, "c1", "Name").style))
+            self.assertIn("✓ solved", self.cell(app, "c1", "Status").plain)
+            self.assertIn("SOLVED Challenge 1", app.screen.feed[-1].plain)
+            self.assertIn("solved 1/3", str(app.screen.query_one("#head", Static).render()))
+            app.screen.rows["c1"].flash_until = 1.0
+            app.screen.tick()
+            self.assertNotIn("on ", str(self.cell(app, "c1", "Name").style))
+
+    async def test_keys_call_the_controller(self):
+        for size in (SMALL, LARGE):
+            app = self.app()
+            with self.subTest(size=size):
+                async with app.run_test(size=size) as pilot:
+                    await self.ready(pilot)
+                    fake, cid = self.fakes[-1], app.screen.selected()
+                    await pilot.press("p")
+                    await pilot.pause()
+                    await pilot.press("p", "s", "r", "x")
+                    await pilot.press("h", *"try sql", "enter")
+                    await pilot.press("f", *"flag{q}", "enter")
+                    await pilot.press("h", "a", "escape", "w")
+                    await self.until(pilot, lambda: ("window", cid) in fake.calls)
+                    self.assertEqual(fake.calls, [("pause", True), ("pause", False), ("skip", cid), ("retry", cid),
+                                                  ("race", cid), ("hint", cid, "try sql"), ("submit", cid, "flag{q}"),
+                                                  ("window", cid)])
+                    await pilot.press("c")
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, tui.SettingsScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    await pilot.press("q")
+                    await self.until(pilot, lambda: not app.is_running)
+                    self.assertEqual(fake.calls.count(("stop",)), 1)
+
+    async def test_failing_action_is_reported_without_details(self):
+        app = self.app()
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            self.fakes[-1].skip = mock.AsyncMock(side_effect=RuntimeError(SECRET))
+            with self.assertLogs(tui.log, "ERROR") as logs, mock.patch.object(app, "notify") as notify:
+                await pilot.press("s")
+                await self.until(pilot, lambda: notify.called)
+            self.assertIn("RuntimeError", notify.call_args.args[0])
+            self.assertNotIn(SECRET, notify.call_args.args[0] + "".join(logs.output))
+
+    async def test_open_needs_a_display(self):
+        item = Chal("c0", "a", dir=self.dir)
+        app = self.app(items=[item])
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            with mock.patch.object(tui.subprocess, "Popen") as popen, mock.patch.object(app, "notify") as notify, \
+                    mock.patch.object(tui.shutil, "which", return_value="/usr/bin/xdg-open"):
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("DISPLAY", None)
+                    os.environ.pop("WAYLAND_DISPLAY", None)
+                    await pilot.press("o")
+                    popen.assert_not_called()
+                    self.assertIn(str(self.dir.resolve()), notify.call_args.args[0])
+                    os.environ["DISPLAY"] = ":0"
+                    await pilot.press("o")
+                    self.assertEqual(popen.call_args.args[0], ["xdg-open", str(self.dir.resolve())])
+
+    async def test_window_runs_the_attach_command_while_events_keep_flowing(self):
+        app = self.app()
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            marker, cid = self.dir / "ran", app.screen.selected()
+            code = f"import time,pathlib; time.sleep(.5); pathlib.Path({str(marker)!r}).touch()"
+            self.fakes[-1].attach = [sys.executable, "-c", code]
+            with mock.patch.object(app, "suspend", contextlib.nullcontext):
+                await pilot.press("w")
+                self.fakes[-1].bus.emit("chal", cid, turns=9)
+                await self.until(pilot, lambda: app.screen.rows[cid].turns == 9)
+                self.assertFalse(marker.exists())
+                await self.until(pilot, marker.exists)
+            with mock.patch.object(app, "notify") as notify:       # the test driver cannot suspend
+                await pilot.press("w")
+                await self.until(pilot, lambda: notify.called)
+                self.assertIn("another terminal", notify.call_args.args[0])
+
+    async def test_untrusted_text_is_shown_literally(self):
+        item = Chal("c0", EVIL, EVIL, 5, description=EVIL)
+        for size in (SMALL, LARGE):
+            app = self.app(items=[item])
+            with self.subTest(size=size):
+                async with app.run_test(size=size) as pilot:
+                    await self.ready(pilot)
+                    fake = self.fakes[-1]
+                    fake.db.set("c0", status=Status.NEEDS_YOU, note=EVIL, reason=EVIL)
+                    fake.db.put_submission("c0", EVIL, "held")
+                    fake.bus.emit("log", "c0", text=EVIL + "\nline two")
+                    fake.bus.emit("log", None, text=EVIL)
+                    fake.bus.emit("chal", "c0", action=EVIL, reason=EVIL, model=EVIL, status="needs_you")
+                    fake.bus.emit("run", "c0", cmd=EVIL, exit_code=1, chars=1, preview=EVIL)
+                    fake.bus.emit("submit", "c0", status="wrong", masked=EVIL)
+                    fake.bus.emit("solved", "c0", by=EVIL, model=EVIL, points=1)
+                    fake.bus.emit("score", name=EVIL, score=EVIL, rank=EVIL)
+                    fake.bus.emit("notice", level="error", text=EVIL)
+                    fake.bus.emit("chal", "c0", status="no such status")       # malformed: logged, not fatal
+                    with self.assertLogs(tui.log, "ERROR"):
+                        app.screen.tick()
+                    app.screen.tell(EVIL)
+                    await pilot.press("l")
+                    await pilot.pause()
+                    await pilot.press("h")
+                    await pilot.pause()
+                    app.export_screenshot()
+                    self.assertTrue(app.is_running)
+                    board = app.screen_stack[-2]
+                    self.assertTrue(board.rows["c0"].name.startswith("[red]x[/red] [@click=app.quit]pwn[/] red"))
+                    shown = [t.plain for t in (*board.logs["c0"], *board.feed)] + [board.notes("c0").plain]
+                    for text in "".join(shown).replace("\n", ""), board.rows["c0"].name, board.rows["c0"].action:
+                        self.assertTrue(text.isprintable(), ascii(text))
+
+    async def test_burst_stays_responsive_and_bounded(self):
+        app = self.app(items=chals(120))
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            bus, board = self.fakes[-1].bus, app.screen
+            bus.emit("chal", "c7", status="solving")
+            start = time.perf_counter()
+            for i in range(5000):
+                bus.emit("run", f"c{i % 120}", cmd=f"cmd {i}", exit_code=0, chars=i, preview="x" * 200)
+            for i in range(5000):
+                bus.emit("log", "c0", text=f"line {i}")
+            emitted = time.perf_counter() - start
+            start = time.perf_counter()
+            board.tick()
+            drained = time.perf_counter() - start
+            self.assertLess(emitted, 0.5)
+            self.assertLess(drained, 1.0)
+            self.assertIs(board.rows["c7"].status, Status.SOLVING)       # not pushed out by the log flood
+            self.assertLessEqual(max(map(len, board.logs.values())), tui.LOG_LINES)
+            before = board.selected()
+            start = time.perf_counter()
+            await pilot.press("down")
+            await pilot.pause()
+            self.assertLess(time.perf_counter() - start, 1.5)
+            self.assertNotEqual(board.selected(), before)
+
+    async def test_small_screen_switches_between_table_and_log(self):
+        app = self.app()
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            table, side = app.screen.query_one("#table"), app.screen.query_one("#side")
+            self.assertEqual((table.display, side.display), (True, False))
+            self.fakes[-1].bus.emit("log", app.screen.selected(), text="hello log")
+            await pilot.press("enter")
+            await self.until(pilot, lambda: "hello log" in "".join(
+                s.text for s in app.screen.query_one("#log").lines))
+            self.assertEqual((table.display, side.display), (False, True))
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual((table.display, side.display), (True, False))
+            await pilot.resize_terminal(*LARGE)
+            await pilot.pause()
+            self.assertEqual((table.display, side.display), (True, True))
+
+    # settings --------------------------------------------------------------------------------------
+
+    async def test_settings_round_trip(self):
+        for size in (SMALL, LARGE):
+            cfg = config.PlayConfig(machines=[config.Machine("omen", "http://100.64.0.2:1", 2)])
+            app = self.app(cfg=cfg)
+            with self.subTest(size=size):
+                async with app.run_test(size=size) as pilot:
+                    await self.ready(pilot)
+                    await pilot.press("c")
+                    await pilot.pause()
+                    screen = app.screen
+                    screen.query(".remove").first(Button).press()
+                    await pilot.pause()
+                    screen.query_one("#add", Button).press()
+                    await pilot.pause()
+                    panel = screen.query(tui.StagePanel).last()
+                    self.assertEqual(panel.border_title, "Stage 3")
+                    panel.query_one(".backend", Select).value = "codex"
+                    panel.query_one(".effort", Select).value = "high"
+                    for name, value in (("model", "gpt-x"), ("max_turns", "7"), ("budget_usd", "1.5"),
+                                        ("max_context", "90000"), ("retries", "2")):
+                        panel.query_one(f".{name}", Input).value = value
+                    for name, value in (("categories", "web, pwn"), ("min_points", "50"), ("max_points", "400"),
+                                        ("global_usd", "12.5"), ("concurrency", "9"), ("global_tokens", "1000"),
+                                        ("writeup_skip", "misc"), ("accent", "#ff8800")):
+                        screen.query_one(f"#{name}", Input).value = value
+                    screen.query_one("#writeup", Checkbox).value = False
+                    screen.query_one("#race", Checkbox).value = True
+                    screen.query_one("#theme", Select).value = "nord"
+                    await pilot.press("ctrl+s")
+                    await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
+                    want = config.PlayConfig()
+                    want.stages = [*want.stages[1:], config.Stage("codex", "gpt-x", "high", 7, 1.5, 90000, 2)]
+                    want.filters = config.Filters(["web", "pwn"], 50, 400)
+                    want.limits.global_usd, want.limits.concurrency, want.limits.global_tokens = 12.5, 9, 1000
+                    want.options.writeup, want.options.writeup_skip, want.options.race = False, ["misc"], True
+                    want.look, want.machines = config.Look("nord", "#ff8800"), cfg.machines
+                    self.assertEqual(config.load(self.path), want)
+                    self.assertEqual(self.fakes[-1].cfg, want)
+                    self.assertEqual((app.theme, app.accent), ("nord|#ff8800", "#ff8800"))
+
+    async def test_settings_reject_bad_values(self):
+        app = self.app()
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            await pilot.press("c")
+            await pilot.pause()
+            for selector, value, expected in (("#concurrency", "99", "1..64"), ("#concurrency", "x", "whole number"),
+                                              ("#global_usd", "nan", "0 or more"), ("#accent", "[red]", "#7dd3fc"),
+                                              (".max_context", "100000", "Haiku"), (".max_turns", "0", "positive"),
+                                              (".model", " ", "enter a model")):
+                box = app.screen.query(selector).first(Input)
+                old, box.value = box.value, value
+                await pilot.press("ctrl+s")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, tui.SettingsScreen)
+                self.assertIn(expected, self.message(app))
+                box.value = old
+            self.assertFalse(self.path.exists())
+
+    # looks -------------------------------------------------------------------------------------------
+
+    @unittest.skipUnless(os.environ.get("TUI_SHOTS"), "set TUI_SHOTS to write screenshots")
+    async def test_screenshots(self):
+        out = Path(os.environ["TUI_SHOTS"])
+        out.mkdir(parents=True, exist_ok=True)
+        real = ["Baby SQL", "Lattice Lullaby", "ret2nowhere", "Lost Packets", "VM in a VM", "Cookie Monster",
+                "RSA for Dummies", "House of Cards", "Deleted Scenes", "Obfuscated Oracle", "Prototype Party", "日本語 [b]x"]
+        states = ("solving", "solving", "triage", "waiting", "solved", "needs_you", "queued", "parked", "refused",
+                  "skipped", "new", "solved")
+        items = chals(12)
+        for c, name in zip(items, real):
+            c.name = name
+        for size in (SMALL, LARGE):
+            tag = f"{size[0]}x{size[1]}"
+            app = self.app(prefill=None, items=items)
+            async with app.run_test(size=size) as pilot:
+                await pilot.pause()
+                app.save_screenshot(str(out / f"connect-{tag}.svg"))
+                app.screen.query_one("#advanced", Collapsible).collapsed = False
+                app.screen.query_one("#url", Input).value = INFO.url
+                app.screen.query_one("#token", Input).value = SECRET
+                app.screen.query_one("#rules", Checkbox).value = True
+                await pilot.pause()
+                app.save_screenshot(str(out / f"connect-advanced-{tag}.svg"))
+                app.screen.query_one("#go", Button).press()
+                await self.ready(pilot)
+                fake = self.fakes[-1]
+                for c, state in zip(items, states):
+                    fake.db.set(c.id, status=state)
+                    fake.bus.emit("chal", c.id, status=state, model="claude-haiku-5-5", turns=3)
+                fake.db.set("c0", note="Login form is injectable: ' OR 1=1 works.\nTable users has 3 columns.")
+                for i in range(20):
+                    fake.bus._subs[0](Event("usage", "c0", {"input": 900 * (i % 7), "cost": 1.03}, time.time() - i * 15))
+                    fake.bus.emit("run", "c0", cmd=f"curl -s http://web:8080/?id={i}", exit_code=i % 2, chars=412,
+                                  preview="<html><body>Welcome back, guest")
+                fake.bus.emit("score", name="us", score=1204, rank=12)
+                fake.bus.emit("submit", "c4", status="wrong", masked="flag{a...z}")
+                fake.bus.emit("submit", "c4", status="correct", masked="flag{b...y}")
+                fake.bus.emit("notice", level="warning", text="Rate limited, waiting 30 s")
+                fake.bus.emit("solved", "c4", model="claude-haiku-5-5", points=104)
+                app.screen.query_one(DataTable).move_cursor(row=app.screen.query_one(DataTable).get_row_index("c0"))
+                await pilot.pause(0.6)
+                app.save_screenshot(str(out / f"dashboard-{tag}.svg"))
+                if size == SMALL:
+                    await pilot.press("l")
+                    await pilot.pause(0.4)
+                    app.save_screenshot(str(out / f"log-{tag}.svg"))
+                    await pilot.press("l")
+                await pilot.press("h")
+                await pilot.pause()
+                app.save_screenshot(str(out / f"hint-{tag}.svg"))
+                await pilot.press("escape", "c")
+                await pilot.pause()
+                app.save_screenshot(str(out / f"settings-{tag}.svg"))
+
+
+if __name__ == "__main__":
+    unittest.main()
