@@ -609,6 +609,17 @@ class ResumeTest(Base):
         self.assertIn("/files/a1/chal.zip", e.db.state("2")["reason"])
         self.assertEqual({u["chal_id"] for u in e.db.usage()}, {"3"})
 
+    async def test_missing_material_stops_the_ladder_at_the_second_opinion(self):
+        gone = [("say", "MISSING: the capture file")]
+        e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), {HAIKU: gone, SONNET: gone, OPUS: WIN})
+        await self.finish(e)
+        self.assertEqual((self.status(e, "1"), e.db.state("1")["reason"]), ("needs_you", "missing: the capture file"))
+        self.assertEqual([(u["model"], u["turns"]) for u in e.db.usage("1")], [(HAIKU, 1), (SONNET, 1)])
+        e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), {OPUS: WIN}, resume=True)
+        await e.retry("1")                              # the operator disagrees
+        await self.finish(e)
+        self.assertEqual(self.status(e, "1"), "solved")
+
     async def test_withdrawn_challenges_are_neither_resumed_nor_retried(self):
         p = FakePlatform([], {"1": FLAG})
         e = self.engine(p, {HAIKU: WIN})

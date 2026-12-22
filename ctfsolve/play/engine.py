@@ -664,6 +664,8 @@ class Engine:
                     self._set(cid, status=Status.WAITING, reason=res.reason)
                 elif stage_no >= len(self.cfg.stages):
                     self._park(cid, res.reason)
+                elif stage_no > 1 and res.reason.startswith("missing: "):     # two models agree; r asks the next one
+                    self._set(cid, status=Status.NEEDS_YOU, stage=stage_no + 1, reason=res.reason)
                 else:
                     self._set(cid, status=Status.WAITING, stage=stage_no + 1, reason=res.reason)
 

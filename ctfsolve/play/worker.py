@@ -361,6 +361,9 @@ class StageRun:
                     self.last_text = ev.text
                 if self.tools.stop_reason:
                     return self._failed()
+                if m := prompts.MISSING.match(ev.text):
+                    self.tools.end("missing: " + clean(m[1])[:200])
+                    return self._failed()
                 if nudges == 0 or not ev.text:
                     self.tools.end("gave up")
                     return self._failed()
