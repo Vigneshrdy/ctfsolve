@@ -1,5 +1,28 @@
 # ctfsolve — Final report
 
+## Fast solver (`ctfsolve play`), branch `fast-solver`, 2026-12-22
+
+### Old and new solver on the same ten imported challenges
+Drawn at random with a fixed seed (`benchmarks/compare.py`), same model ladder (Haiku 5.5, Sonnet 5.6, Opus 5.6), five in parallel, a fresh player account for each run. Tokens are input, cache writes, cache reads and output together. Dollars are list-price equivalents on a subscription, not charges.
+
+| run | solved | tokens | cost | time | per solve, failures included |
+|---|---:|---:|---:|---:|---|
+| old solver | 4 | 1,907,111 | $0.267 | 868 s | 476,778 tokens, $0.067 |
+| new, first run (`d04bc34`) | 4 | 633,581 | $0.727 | 974 s | 158,395 tokens, $0.182 |
+| new, second run (`2ea804b`) | 4 | 376,437 | $0.275 | 686 s | 94,109 tokens, $0.069 |
+
+How to read it:
+- All runs solved the same four challenges. The new solver needs about a fifth of the old one's tokens, at the same cost: it uses fewer tokens, but more of them from Sonnet.
+- The other six could probably not be solved here: three have no handout on the platform, one had its flag removed at import, and the remote services of two no longer answer. So this sample measures cost, and says little about how many challenges either solver can solve.
+- Between the two runs the solver was changed because of what the first one showed (a missing handout goes to the operator before any tokens are spent; a second model that agrees something is missing ends the ladder). The second run is therefore a check of those changes, not an independent measurement.
+- One run each. Differences between runs of the same solver were not measured.
+- Some Sonnet 5.6 sessions were answered by `claude-sonnet-5` instead. The cause was not established; these turns are charged at that model's price.
+
+### Not measured or not done
+- **verialabs/ctf-agent on the same ten:** not run, its cost was not approved. The target of at most 25% of its tokens per solve is unmeasured.
+- Platforms other than CTFd, team mode, a public event, and workers on two physical machines.
+- The full 43-challenge benchmark.
+
 ## Phase 10 consolidated status (supersedes the open items below)
 
 **Start:** `3656810`. **Release candidate:** `79a42e0` (pushed to `origin/main`). Archive: `runtime/release/ctfsolve-79a42e0.tar.gz` (297 tracked files, built with `git archive`; no credentials, evaluator answers, runtime databases or audit logs).
