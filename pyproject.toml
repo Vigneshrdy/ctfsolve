@@ -1,0 +1,16 @@
+[project]
+name = "ctfsolve"
+version = "0.2.0"
+description = "Autonomous, low-token CTF solver for events that allow AI agents and for local labs"
+requires-python = ">=3.12"
+dependencies = ["ctf-dl==0.3.3", "ctfbridge==0.8.10", "textual==8.2.8"]
+
+[project.scripts]
+ctfsolve = "ctfsolve.__main__:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ctfsolve*"]

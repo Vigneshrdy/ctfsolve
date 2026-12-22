@@ -36,3 +36,6 @@ tmp/
 
 # offline fixture answer key (only the evaluator reads it)
 fixtures/evaluator/
+
+# packaging
+*.egg-info/
