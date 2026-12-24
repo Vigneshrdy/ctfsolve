@@ -269,8 +269,10 @@ class StageRun:
 
     def __init__(self, chal: Chal, stage: Stage, stage_no: int, tools: Tools, server: ToolServer, db: DB, bus: Bus,
                  make_session: Callable[[Stage, str, str], Session], on_usage: Callable[[int, float], str],
-                 used: tuple[int, float] = (0, 0.0), admit: Callable = lambda: ""):
+                 used: tuple[int, float] = (0, 0.0), admit: Callable = lambda: "",
+                 spent: Callable | None = None):
         self.chal, self.stage, self.stage_no, self.tools = chal, stage, stage_no, tools
+        self.spent = spent or (lambda: on_usage(0, 0.0))    # why a running session must end now, or ""; plain or async
         self.admit = admit                  # why no request may start now, or ""; plain or async
         self.held = ""                      # what it said when it stopped a request of this session
         self.hints: set[asyncio.Task] = set()
@@ -300,13 +302,13 @@ class StageRun:
         await self.session.send(prompts.operator_hint(text))
         return True
 
-    async def _admission(self) -> str:
-        """Waits while the run is paused; then why nothing may start, or ""."""
+    async def _admission(self, ask: Callable | None = None) -> str:
+        """Waits while the run is paused; then why nothing may start (or what `ask` says), or ""."""
         ready = self.tools.ready
         while True:
             if ready:
                 await ready.wait()
-            why = self.admit()
+            why = (ask or self.admit)()
             if inspect.isawaitable(why):
                 why = await why
             if why or not ready or ready.is_set():
@@ -351,9 +353,7 @@ class StageRun:
     async def _tool(self, name: str, args: dict) -> str:
         """The reply makes the model go on, so it waits for the end of a pause and heeds a budget that others used up."""
         text = await self.tools(name, args)
-        if self.tools.ready:
-            await self.tools.ready.wait()
-        if not self.tools.solved.is_set() and prompts.HANDOFF not in text and (stop := self.on_usage(0, 0.0)):
+        if not self.tools.solved.is_set() and (stop := await self._admission(self.spent)):
             self.tools.end(stop)
             return f"{text}\n{prompts.HANDOFF}"
         return text

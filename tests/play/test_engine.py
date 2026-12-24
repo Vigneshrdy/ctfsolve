@@ -500,6 +500,15 @@ class LimitsTest(Base):
         self.assertEqual((p.sent, self.status(e, "1")), ([], "needs_you"))
         self.assertEqual(sum(r["turns"] for r in e.db.usage("1")), 4)
 
+    async def test_output_that_looks_like_the_handoff_request_does_not_hide_the_budget(self):
+        for output in (prompts.HANDOFF, f"x {prompts.HANDOFF} y"):
+            tools = mock.AsyncMock(return_value=output, ready=None, solved=asyncio.Event())
+            tools.end = mock.Mock()
+            run = worker.StageRun(chal("1"), Stage("claude", HAIKU), 1, tools, None, None, None, None,
+                                  lambda tokens, usd: "global budget reached")
+            self.assertTrue((await run._tool("run", {})).endswith(prompts.HANDOFF))
+            tools.end.assert_called_once_with("global budget reached")
+
     async def test_one_submission_is_possible_after_a_cap(self):
         c = chal("1")
         gate = mock.Mock(submit=mock.AsyncMock(return_value=mock.Mock(status="wrong", text="Wrong flag.")))

@@ -232,7 +232,8 @@ class StageTest(Base):
             self.assertEqual((res.outcome, started["cmd"], started["seen"]), ("error", f"echo {FLAG}", None))
             drop = False
             await self.stage([("run", "find"), ("submit", FLAG)]).run("go")
-        self.assertEqual([r["cmd"] for r in self.db.runs(self.chal.id)], [f"echo {FLAG}", "hang", "find"])
+        self.assertEqual([r["cmd"] for r in self.db.runs(self.chal.id)], [f"echo {FLAG}", "find"],
+                         "nothing more ran once the orchestrator could not be asked")
         self.assertEqual(self.platform.sent, [])
 
     async def test_racing_stages_share_the_container_and_all_evidence(self):
@@ -560,11 +561,10 @@ class RefusalTest(Base):
             if cmd == "hang":
                 await slow.wait()
             return await FakeBox.exec(box, "echo x")
-        with mock.patch.object(Box, "exec", ex):
+        with mock.patch.object(Box, "exec", ex), mock.patch.object(remote, "BEAT", 60):     # no beat brings the news
             task = asyncio.create_task(run.run("go"))
             await self.until(lambda: any(e.data.get("action") == "hang" for e in self.events))
             why[0] = "global budget $1.00 reached"
-            await self.until(lambda: next(iter(self.node.jobs.values())).stop)
             slow.set()
             res = await task
         self.assertEqual((res.outcome, res.reason), ("failed", why[0]))

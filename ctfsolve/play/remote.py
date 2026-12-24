@@ -184,6 +184,10 @@ class _Job:
         """The budget and the pause are the orchestrator's. It has read all usage sent so far when it answers."""
         return self.stop or (await self._ask("admit"))["text"]
 
+    async def spent(self) -> str:
+        """Asked before every tool reply: the next beat may be too late to stop the request that follows it."""
+        return self.stop or (await self._ask("admit"))["reason"]
+
     async def _ask(self, kind: str, **data) -> dict:
         n = len(self.replies)
         self.replies[n] = asyncio.get_running_loop().create_future()
@@ -555,7 +559,7 @@ class WorkerNode:
         db = job.place.db
         tools = Tools(chal, box, db, job, job.bus, cfg, job.place.evidence, job.stage_no, "", job.ready)
         job.run = StageRun(chal, stage, job.stage_no, tools, self.tools, db, job.bus, make_session,
-                           lambda tokens, usd: job.stop, (int(turns), float(usd)), job.admit)
+                           lambda tokens, usd: job.stop, (int(turns), float(usd)), job.admit, job.spent)
         if job.stop:
             tools.end(job.stop)
         return asdict(await job.run.run(str(msg["message"])))
@@ -937,7 +941,7 @@ class RemoteRun:
     async def _admit(self, n: int) -> None:
         while self._paused():
             await self.ready.wait()
-        await self._reply(n, "", self.admit())
+        await self._reply(n, "", self.admit(), self.on_usage(0, 0.0))
 
     async def _submit(self, n: int, flag: str, known: set[int]) -> None:
         cid, reason = self.chal.id, ""
