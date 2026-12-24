@@ -18,7 +18,7 @@ How to read it:
 - One run each. The variation between runs of the same solver was not measured, and one solve more or less is within what chance can do. The time of the new solver includes downloading the attachments.
 
 ### Earlier comparison, not like for like
-On another ten challenges both solvers solved the same four. The old one used 1,907,111 tokens and $0.267; the new one 633,581 and $0.727 in a first run (`d04bc34`), and 376,437 and $0.275 in a second (`2ea804b`) after changes made because of the first. An earlier version of this report concluded that the new solver needs a fifth of the tokens. That does not hold in general: the old solver was not shown the descriptions, the second run was tuned on the same sample, most of the gain came from handing challenges with missing files to the operator, and the fresh sample above does not confirm it.
+On another ten challenges both solvers solved the same four. The old one used 1,907,111 tokens and $0.267; the new one 633,581 and $0.727 in a first run (`89007b6`), and 376,437 and $0.275 in a second (`a68ca89`) after changes made because of the first. An earlier version of this report concluded that the new solver needs a fifth of the tokens. That does not hold in general: the old solver was not shown the descriptions, the second run was tuned on the same sample, most of the gain came from handing challenges with missing files to the operator, and the fresh sample above does not confirm it.
 
 ### Models that answered instead of the configured one
 Some Sonnet 5.6 and Opus 5.6 requests were answered by `claude-sonnet-5` or `claude-opus-4-8`. The cause was not established. These turns are charged at the price of the model that answered.

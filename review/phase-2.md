@@ -1,6 +1,6 @@
 # Phase 2 review
 
-Reviewer: Codex `gpt-6.2-astra`. Reviewed `e13d74d..0bc2e55` on 2026-12-22.
+Reviewer: Codex `gpt-6.2-astra`. Reviewed `e13d74d..b23df9f` on 2026-12-22.
 
 VERDICT: BLOCK
 

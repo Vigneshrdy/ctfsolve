@@ -1,0 +1,21 @@
+# Phase 4-round2 review
+
+Reviewer: Codex `gpt-6-luna`, effort max. Reviewed `a206b4f..d536f55` on 2026-12-24.
+
+VERDICT: BLOCK
+
+## Blocking
+
+- **Input parity is not fully resolved.** `select` saves the description, connection line, hints, attachments, and their hashes in the local sample ([compare.py:99–113](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:99)). The old solver uses that snapshot, but the new solver is launched against the CTFd URL and downloads its inputs again ([compare.py:139–148](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:139)). If a challenge description or attachment changes between runs, the manifest still records the old bytes while the new solver sees the updated ones. Make both arms consume the frozen inputs, or verify the new solver’s downloaded inputs against the manifest and reject a mismatch.
+
+- **The common caps are asymmetric.** The new result is disqualified when it exceeds turns, tokens, or cost ([compare.py:165–187](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:165)). The old result is credited from terminal status and a correct submission without the same check; the code explicitly allows its last turn to overshoot ([compare.py:178–179](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:178)). That overshoot occurs in the published data: old `Magic Star` used 313,606 tokens ([compare JSON:53–60](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare-2026-12-22.json:53)). If an old solver’s final over-limit turn solved a challenge, it would count while an equivalent new solve would not. Apply the same post-run cap rule to both arms, or explicitly implement the same turn-start limit semantics for both.
+
+- **The report tests miss key claims.** The cap test uses 31 tiny calls, so it exercises the turn limit but would still pass if token and dollar checks were removed. It also gives the new solver a correct submission, so it does not test the new arm’s submission gate. No test exercises `select` or verifies the equal-input manifest. ([test_compare.py:74–79](/tmp/tmp.fR83lABwTM/repo/tests/test_compare.py:74), [compare.py:99–113](/tmp/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:99)) Add separate token-cap, dollar-cap, and new-solver-without-correct-submission cases, plus a mocked selection test that checks the generated text and hashes.
+
+- **The admin check fails open on unexpected responses.** `_fresh_player` treats only HTTP 200 as proof that a token is admin; a 500 or 404 from `/api/v1/configs` proceeds to the user and solve checks ([compare.py:59–70](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:59)). If that endpoint errors while the remaining endpoints work, an admin with no existing solves can pass the benchmark gate. Require the expected non-admin response (the tests model 403) and abort on any other status; add a 5xx test. The existing test covers only the normal 200-admin and 403-player cases ([test_compare.py:88–101](/tmp/tmp.fR83lABwTM/repo/tests/test_compare.py:88)).
+
+## Non-blocking
+
+- **Other comparison fixes are resolved.** Both arms are repriced from the shared function ([compare.py:152–161](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:152)); the published totals reconcile to the report: old 1,375,168 tokens and $0.197, new 1,371,829 tokens and $0.713 ([FINAL_REPORT.md:8–11](/tmp/tmp.fR83lABwTM/repo/FINAL_REPORT.md:8)). Incomplete measurements suppress aggregate totals, with coverage for missing and nonterminal records ([compare.py:203–207](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:203), [test_compare.py:67–72](/tmp/tmp.fR83lABwTM/repo/tests/test_compare.py:67)). The published JSON also contains challenge IDs, input hashes, and outcomes ([compare JSON:14–22](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare-2026-12-22.json:14)).
+
+- `LIMITS` includes `max_wall_s`, but `_over` does not check it ([compare.py:43](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:43), [compare.py:165–166](/tmp/tmp.fR83lABwTM/repo/benchmarks/compare.py:165)). The report names only the other three shared caps, and the new run’s total time is 332 seconds, so this does not affect the published result. If the one-hour limit is meant to be shared, record per-challenge time and enforce it.

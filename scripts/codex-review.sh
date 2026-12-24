@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 phase=$1 base=$2 brief=$3
 model=${CODEX_REVIEW_MODEL:-gpt-6.2-astra}
+effort=${CODEX_REVIEW_EFFORT:-high}
 mkdir -p review
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -25,12 +26,12 @@ out="$PWD/review/phase-$phase.md"
   cat "$brief"
 } > "$tmp/prompt.txt"
 codex exec -C "$tmp/repo" -s read-only --ephemeral --ignore-user-config -m "$model" \
-  -c 'model_reasoning_effort="high"' -c 'web_search="disabled"' -o "$tmp/answer.md" - \
+  -c 'model_reasoning_effort="'"$effort"'"' -c 'web_search="disabled"' -o "$tmp/answer.md" - \
   < "$tmp/prompt.txt" > "$tmp/log.txt" 2>&1 || { tail -5 "$tmp/log.txt"; exit 1; }
 {
   echo "# Phase $phase review"
   echo
-  echo "Reviewer: Codex \`$model\`. Reviewed \`$(git rev-parse --short "$base")..$(git rev-parse --short HEAD)\` on $(date +%F)."
+  echo "Reviewer: Codex \`$model\`, effort $effort. Reviewed \`$(git rev-parse --short "$base")..$(git rev-parse --short HEAD)\` on $(date +%F)."
   echo
   cat "$tmp/answer.md"
 } > "$out"
