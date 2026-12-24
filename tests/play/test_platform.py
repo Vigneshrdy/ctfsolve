@@ -469,6 +469,19 @@ class PlatformTest(unittest.IsolatedAsyncioTestCase):
         self.ctfd.challenges[cid]["max_attempts"] = 4
         self.assertEqual(await p.attempts(str(cid)), (2, 4))
 
+    async def test_an_answer_without_the_limit_is_not_no_limit(self):
+        p = CTFPlatform("http://127.0.0.1:1", token="x")
+        p._client = object()
+        with mock.patch.object(CTFPlatform, "_is_ctfd", True):
+            for answer, expected in (({"attempts": 1, "max_attempts": 0}, (1, 0)), ({"max_attempts": None}, (None, 0)),
+                                     ({}, None), ({"attempts": 1}, None), ({"max_attempts": "5"}, None)):
+                with self.subTest(answer), mock.patch.object(p, "_get", mock.AsyncMock(return_value=answer)):
+                    if expected is None:
+                        with self.assertRaises(PlatformError):
+                            await p.attempts("1")
+                    else:
+                        self.assertEqual(await p.attempts("1"), expected)
+
     async def test_identity_is_the_credential_that_logs_in(self):
         """Elsewhere than on CTFd nobody confirms the username that was typed next to a token."""
         seen = []

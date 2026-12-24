@@ -42,7 +42,10 @@ OPEN = (Status.NEW.value, Status.QUEUED.value, Status.TRIAGE.value, Status.SOLVI
 _INSTANCE_TYPES = re.compile(r"docker|container|instance|k8s|kube|whale|owl|multiservice|chall-manager", re.I)
 _INSTANCE_TEXT = re.compile(r"\b(start|launch|spawn|deploy|request)\b.{0,30}\binstance\b|\binstancer\b", re.I)
 # A link to a file on the platform itself. If nothing was attached, no solver can get it.
-_FILE_LINK = re.compile(r"""(?:\]\(|href=["'])(/[^\s)"']*(?:handout|download|attachment|/files/|\.\w{1,5}(?=[)"']))[^\s)"']*)""", re.I)
+# Only what cannot be anything else: rules, pictures and other pages are linked from solvable challenges too.
+_FILE_LINK = re.compile(r"""(?:\]\(|href=["'])(/[^\s)"']*(?:handout|attachment|\.(?:zip|rar|7z|tar|t?gz|xz|bz2|pcap(?:ng)?|exe|"""
+                        r"""elf|bin|img|iso|raw|dmp|e01|apk|jar|wasm)(?=[)"'?]))[^\s)"']*)""", re.I)
+_VAGUE = set("the and for file files data from this that was were with not missing provided given attached challenge".split())
 _BROWSER_TEXT = re.compile(r"\b(admin|xss|headless) ?bot\b|\breport\b.{0,40}\bto (the )?admin\b", re.I)
 
 
@@ -62,7 +65,8 @@ class Host:
     name: str
     cap: int
     remote: object = None           # remote.RemoteMachine
-    slots: int = 0
+    offers: int = 1 << 30           # what the worker itself allows at once
+    slots: int = 0                  # what is used now: less than the cap after a usage limit
     down: bool = False
     why: str | None = None          # last reason not to use it; None before the first check
     limited_until: float = 0.0
@@ -71,6 +75,12 @@ class Host:
 
     def __post_init__(self) -> None:
         self.slots, self.down = self.cap, self.remote is not None      # a worker is used once it answered
+        self.wanted = self.cap      # as configured
+
+    def resize(self) -> None:
+        """Follow the configured and the offered number, but keep a reduction made after a usage limit."""
+        cap = min(self.wanted, self.offers)
+        self.slots, self.cap = cap if self.slots >= self.cap else min(self.slots, cap), cap
 
 
 GONE = "no longer listed on the platform"
@@ -78,8 +88,15 @@ GONE = "no longer listed on the platform"
 
 def folder(cid: str) -> str:
     name = re.sub(r"[^A-Za-z0-9_-]", "_", cid)[:80]
-    # "7/a" and "7_a" must not share a directory
-    return name if name == cid else f"{name}-{hashlib.sha256(cid.encode()).hexdigest()[:16]}"
+    # "7/a" and "7_a" must not share a directory. No id that is used as it is contains the dot.
+    return name if name == cid else f"{name}.{hashlib.sha256(cid.encode()).hexdigest()[:16]}"
+
+
+def _corroborated(missing: str, others: list[str]) -> bool:
+    """True if another model missed the same thing, judged by a word that names it."""
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]{3,}", text.lower())) - _VAGUE
+    return any(words(missing) & words(o) for o in others)
 
 
 def append_private(path: Path, entry: dict) -> None:
@@ -313,8 +330,8 @@ class Engine:
             info = await h.remote.health()
             lacking = {s.backend for s in self.cfg.stages} - set(info["backends"])
             why = "no sandbox image" if not info["image"] else f"no {', '.join(sorted(lacking))} CLI" if lacking else ""
-            h.cap = min(h.cap, int(info["concurrency"]))
-            h.slots = min(h.slots, h.cap)
+            h.offers = int(info["concurrency"])
+            h.resize()
         except Exception as e:                  # RemoteError texts are safe to show; others only by type
             why = str(e) if type(e).__name__ == "RemoteError" else type(e).__name__
         if why != h.why:
@@ -358,6 +375,7 @@ class Engine:
     def _refill(self, cid: str) -> None:
         for i in range(1, len(self.cfg.stages) + 1):
             self.db.put(f"tries:{cid}:{i}", 0)
+            self.db.put(f"missing:{cid}:{i}", "")
             self._attempt_over(cid, i)
 
     def _budget_reason(self) -> str:
@@ -412,7 +430,7 @@ class Engine:
                 continue
             nxt = max(1, st["stage"])
             early_open |= nxt < HELD_STAGE
-            if c.id not in self.active:
+            if c.id not in self.active and (self._listed is None or c.id in self._listed):
                 waiting.append((nxt, -(c.solves or 0), c.points, c.id))
         for stage, *_, cid in sorted(waiting):
             if stage >= HELD_STAGE and early_open:
@@ -660,11 +678,14 @@ class Engine:
                 self._attempt_over(cid, stage_no)
                 tries = self.db.get(f"tries:{cid}:{stage_no}", 0) + 1
                 self.db.put(f"tries:{cid}:{stage_no}", tries)
+                missing = res.reason.removeprefix("missing: ") if res.reason.startswith("missing: ") else ""
+                self.db.put(f"missing:{cid}:{stage_no}", missing)
+                earlier = [self.db.get(f"missing:{cid}:{i}", "") for i in range(1, stage_no)]
                 if tries <= run.stage.retries:
                     self._set(cid, status=Status.WAITING, reason=res.reason)
                 elif stage_no >= len(self.cfg.stages):
                     self._park(cid, res.reason)
-                elif stage_no > 1 and res.reason.startswith("missing: "):     # two models agree; r asks the next one
+                elif _corroborated(missing, earlier):       # two models agree; r asks the next one
                     self._set(cid, status=Status.NEEDS_YOU, stage=stage_no + 1, reason=res.reason)
                 else:
                     self._set(cid, status=Status.WAITING, stage=stage_no + 1, reason=res.reason)
@@ -835,7 +856,8 @@ class Engine:
         self.cfg = cfg
         for name, cap in [("", cfg.limits.concurrency), *((m.name, m.concurrency) for m in cfg.machines)]:
             if h := self.hosts.get(name):       # machines added now are used from the next start
-                h.cap = h.slots = cap
+                h.wanted = cap
+                h.resize()
         if self.config_path:
             save(cfg, self.config_path)
         for c in self.db.chals():               # filters may have changed

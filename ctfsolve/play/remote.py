@@ -23,6 +23,7 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import time
 from contextlib import aclosing, suppress
 from dataclasses import asdict
@@ -53,7 +54,7 @@ from .worker import LATE_USAGE_WAIT, NOTE_CHARS, StageResult, StageRun, Tools, o
 
 log = logging.getLogger(__name__)
 
-PROTOCOL = "ctfsolve-worker-1"
+PROTOCOL = "ctfsolve-worker-2"
 KEY_ENV = "CTFSOLVE_WORKER_KEY"
 MIN_KEY = 32
 WINDOW = 120                    # seconds a request's clock may differ from the worker's
@@ -62,6 +63,7 @@ GRACE = 20                      # seconds without one before either side gives t
 CLEANUP_WAIT = 90               # a cancelled job answers once its container is gone
 MAX_JSON = 4 << 20
 MAX_LINE = 16 << 20             # one command's full output (2 MB) in base64, plus the command
+MAX_QUEUED = 64 << 20           # messages waiting for a slow orchestrator, outputs not counted: they stay on disk
 MAX_FILE = 512 << 20
 MAX_TOTAL = 1 << 30             # attachments of one challenge
 MAX_FILES = 200
@@ -138,7 +140,9 @@ class _Job:
 
     def __init__(self, job_id: str, stage_no: int, place: _Place):
         self.id, self.stage_no, self.place = job_id, stage_no, place
-        self.out: queue.SimpleQueue[dict | None] = queue.SimpleQueue()
+        self.out: queue.SimpleQueue[tuple[int, dict] | None] = queue.SimpleQueue()     # (size, message)
+        self.backlog: list[int] = []        # runs that the orchestrator has missed; sent first, one at a time
+        self.queued = self.sent = 0         # bytes; each is written by one thread only
         self.beat = time.monotonic()
         self.ready = asyncio.Event()
         self.ready.set()
@@ -151,7 +155,12 @@ class _Job:
         self.bus.subscribe(self._forward)
 
     def send(self, kind: str, **data) -> None:
-        self.out.put({"type": kind, **data})
+        size = len(json.dumps(data))
+        if self.queued - self.sent + size > MAX_QUEUED:
+            log.warning("the orchestrator does not keep up; stopping its job")
+            return self.cancel()            # what it missed is in the database and comes with the next job
+        self.queued += size
+        self.out.put((size, {"type": kind, **data}))
 
     def cancel(self) -> None:
         if not self.over:                   # never interrupt the cleanup
@@ -167,12 +176,19 @@ class _Job:
 
     async def submit(self, cid: str, flag: str, *, source: str) -> GateResult:
         """Stands in for Gate: ask the orchestrator and wait."""
-        n = len(self.replies)
-        self.replies[n] = asyncio.get_running_loop().create_future()
-        self.send("submit", id=n, flag=flag[:4000])
-        r = await self.replies[n]
+        r = await self._ask("submit", flag=flag[:4000])
         self.place.db.set(cid, reason=r["reason"])
         return GateResult(r["status"], r["text"])
+
+    async def admit(self) -> str:
+        """The budget and the pause are the orchestrator's. It has read all usage sent so far when it answers."""
+        return self.stop or (await self._ask("admit"))["text"]
+
+    async def _ask(self, kind: str, **data) -> dict:
+        n = len(self.replies)
+        self.replies[n] = asyncio.get_running_loop().create_future()
+        self.send(kind, id=n, **data)
+        return await self.replies[n]
 
 
 class _RelayDB(DB):
@@ -197,16 +213,14 @@ class _RelayDB(DB):
     def _send(self, cid: str, n: int) -> None:
         row = next(r for r in self.runs(cid) if r["n"] == n)
         for job in self.jobs:
-            self.send_run(job, row)
+            job.send(**self.message(row))
 
     @staticmethod
-    def send_run(job: _Job, r) -> None:
+    def message(r) -> dict:
         about = {"n": r["n"], "stage": r["stage"], "cmd": r["cmd"]}
         if r["seen"] is None:
-            return job.send("start", **about)
-        path = Path(r["evidence"])
-        output = path.read_bytes() if path.exists() else b""
-        job.send("run", **about, seen=r["seen"], exit_code=r["exit_code"], output=base64.b64encode(output).decode())
+            return {"kind": "start", **about}
+        return {"kind": "run", **about, "seen": r["seen"], "exit_code": r["exit_code"], "evidence": r["evidence"]}   # read by _line
 
     def reserve(self, key, usd) -> None:
         """Each request that reports late is announced. The orchestrator ends its reservation itself, with the usage."""
@@ -259,7 +273,6 @@ class WorkerNode:
         self.places: dict[str, _Place] = {}
         self.jobs: dict[str, _Job] = {}
         self.tools = ToolServer()
-        self._nonces: dict[str, float] = {}
         self._lock = Lock()
         self._http: _Http | None = None
         self._stopping = False
@@ -269,7 +282,10 @@ class WorkerNode:
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._loop = asyncio.get_running_loop()
         self._started = time.time()
-        self._nonce_log = self._load_nonces()
+        # Accepted nonces outlive a restart: a sender's clock may be ahead of ours by up to WINDOW.
+        self._nonces = sqlite3.connect(self.state_dir / "nonces.sqlite", check_same_thread=False)
+        self._nonces.execute("PRAGMA synchronous=FULL")
+        self._nonces.execute("CREATE TABLE IF NOT EXISTS nonce(id TEXT PRIMARY KEY, ts REAL) WITHOUT ROWID")
         self.tools.start()
         self._http = _Http(self.address, _handler(self))
         self.address = self.address[0], self._http.server_port
@@ -284,22 +300,11 @@ class WorkerNode:
             await asyncio.to_thread(self._http.shutdown)
             self._http.server_close()
             self._http = None
-            self._nonce_log.close()
+            with self._lock:
+                self._nonces.close()
         for place in self.places.values():
             place.db.close()
         self.places.clear()
-
-    def _load_nonces(self):
-        """Accepted nonces outlive a restart: a sender's clock may be ahead of ours by up to WINDOW."""
-        path = self.state_dir / "nonces"
-        for line in path.read_text().splitlines() if path.exists() else []:
-            if m := re.fullmatch(r"([0-9a-f]{32}) ([0-9]+\.[0-9]+)", line):       # a crash can cut the last line
-                self._nonces[m[1]] = float(m[2])
-        self._nonces = {n: t for n, t in self._nonces.items() if time.time() - t <= 2 * WINDOW}
-        part = path.with_suffix(".part")
-        part.write_text("".join(f"{n} {t:.3f}\n" for n, t in self._nonces.items()))
-        os.replace(part, path)
-        return open(path, "a")
 
     @staticmethod
     async def _cancel(jobs: list[_Job]) -> None:
@@ -319,14 +324,10 @@ class WorkerNode:
         # Nothing signed before the start is accepted either, in case the state directory was deleted.
         if abs(now - float(ts)) > WINDOW or float(ts) < self._started:
             return None
-        with self._lock:
-            self._nonces = {n: t for n, t in self._nonces.items() if now - t <= 2 * WINDOW}
-            if nonce in self._nonces:
-                return None
-            self._nonce_log.write(f"{nonce} {now:.3f}\n")
-            self._nonce_log.flush()             # before the request has any effect
-            self._nonces[nonce] = now
-        return nonce
+        with self._lock, self._nonces as db:    # on disk before the request has any effect
+            db.execute("DELETE FROM nonce WHERE ts<?", (now - 2 * WINDOW,))
+            new = db.execute("INSERT OR IGNORE INTO nonce VALUES(?,?)", (nonce, now)).rowcount
+        return nonce if new else None
 
     def receive(self, path: str, stream, size: int, digest: str) -> None:
         """Store one attachment: /file/<challenge key>/<file tag>/<name in hex>."""
@@ -444,14 +445,16 @@ class WorkerNode:
         job = _Job(msg["job"], stage_no, place)
         job.ready.clear() if msg.get("paused") else None
         place.db.first = max(place.db.first, first)
-        for r in place.db.runs(key):            # recorded while an earlier connection was failing
-            if r["n"] not in have:
-                place.db.send_run(job, r)
+        job.backlog = [r["n"] for r in place.db.runs(key) if r["n"] not in have]    # an earlier connection failed
         place.jobs.add(job)
         self.jobs[job.id] = job
         job.task = asyncio.create_task(self._run(job, path, msg), name=f"job-{key}-{stage_no}")
         job.task.add_done_callback(lambda _: self._ended(job))
         return job
+
+    async def missed(self, job: _Job, key: str, n: int) -> dict:
+        m = job.place.db.message(next(r for r in job.place.db.runs(key) if r["n"] == n))
+        return {"type": m.pop("kind"), **m}
 
     def _ended(self, job: _Job) -> None:
         self.jobs.pop(job.id, None)
@@ -477,7 +480,7 @@ class WorkerNode:
         except Exception as e:
             log.warning("stopping a container failed: %s", type(e).__name__)
         if end:
-            job.out.put(end)
+            job.out.put((0, end))
 
     async def _watch(self, job: _Job) -> None:
         while time.monotonic() - job.beat < GRACE:
@@ -552,7 +555,7 @@ class WorkerNode:
         db = job.place.db
         tools = Tools(chal, box, db, job, job.bus, cfg, job.place.evidence, job.stage_no, "", job.ready)
         job.run = StageRun(chal, stage, job.stage_no, tools, self.tools, db, job.bus, make_session,
-                           lambda tokens, usd: job.stop, (int(turns), float(usd)))
+                           lambda tokens, usd: job.stop, (int(turns), float(usd)), job.admit)
         if job.stop:
             tools.end(job.stop)
         return asdict(await job.run.run(str(msg["message"])))
@@ -582,6 +585,9 @@ def _handler(node: WorkerNode) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
 
         def _line(self, data: dict) -> None:
+            if "evidence" in data:              # a file that is gone ends the connection: nothing false is reported
+                output = Path(data["evidence"]).read_bytes()
+                data = {k: v for k, v in data.items() if k != "evidence"} | {"output": base64.b64encode(output).decode()}
             line = memoryview(_seal(node._key, self.nonce, self.seq, data))
             self.seq += 1
             for i in range(0, len(line), CHUNK):        # so that the timeout is per chunk, not per line
@@ -620,14 +626,17 @@ def _handler(node: WorkerNode) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 if job is None:
                     return self._line(answer)
+                for n in job.backlog:
+                    self._line(self._wait(node.missed(job, msg["chal"]["key"], n)))
                 while True:
                     try:
                         item = job.out.get(timeout=BEAT)
                     except queue.Empty:
-                        item = {"type": "ping"}
+                        item = 0, {"type": "ping"}
                     if item is None:
                         return
-                    self._line(item)
+                    self._line(item[1])
+                    job.sent += item[0]
             finally:
                 if job:                     # the connection broke: there is nobody left to report to
                     with suppress(RuntimeError):
@@ -687,7 +696,7 @@ class RemoteMachine:
                                       f"{self.name} answered {r.status_code}")
                 async for chunk in r.aiter_raw():
                     buf += chunk
-                    while (end := buf.find(b"\n")) >= 0:
+                    while 0 <= (end := buf.find(b"\n")) <= MAX_LINE:
                         yield _unseal(self._key, nonce, seq, bytes(buf[:end]))
                         del buf[:end + 1]
                         seq += 1
@@ -761,8 +770,10 @@ class RemoteRun:
         self.late = bool(stage) and getattr(SESSIONS[stage.backend], "late_usage", False)
         self.unreported = False                 # as in StageRun: tokens were spent that we have not been told
         self.submits: set[asyncio.Task] = set()
-        self.total_turns = sum(r["turns"] for r in machine.db.usage(chal.id))
+        self.asks: set[asyncio.Task] = set()
+        self.known: set[int] = set()            # commands whose output this stream has delivered so far
         self.job = secrets.token_hex(16)
+        self.ref = f"{chal.id}/{stage_no}/{self.job}"
         self.over = False
         self._stop = ""
         self._poke = asyncio.Event()
@@ -796,11 +807,11 @@ class RemoteRun:
             talk.cancel()
             solved.cancel()
             await asyncio.gather(talk, solved, return_exceptions=True)
-            self.m.db.settle(self.job)
+            self.m.db.settle(self.ref)
 
     def _owe(self, on: bool) -> None:           # as in StageRun
         self.unreported = on
-        self.m.db.reserve(self.job, max(0.0, self.stage.budget_usd - self.cost) if on else 0)
+        self.m.db.reserve(self.ref, max(0.0, self.stage.budget_usd - self.cost) if on else 0)
 
     async def hint(self, text: str) -> bool:
         if self.over:
@@ -813,6 +824,7 @@ class RemoteRun:
     async def play(self, path: str, msg: dict) -> dict:
         """Start the job and replay its stream; returns the result message. Always leaves the worker stopped."""
         msg |= await self.m._describe(self.chal, self.services)
+        self.known = set(msg["have"])
         if self.stage and (why := self.admit()):                # reached while the attachments were sent
             return {"outcome": "held", "note": "", "reason": why, "resets_at": None}
         msg |= {"job": self.job, "paused": self._paused()}
@@ -836,7 +848,7 @@ class RemoteRun:
         finally:
             self.over = True
             beat.cancel()
-            for task in self.submits:           # as for a local stage: nothing it asked for outlives it
+            for task in self.submits | self.asks:       # as for a local stage: nothing it asked for outlives it
                 task.cancel()
             if not ended:
                 with suppress(RemoteError):
@@ -855,6 +867,8 @@ class RemoteRun:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._poke.wait(), BEAT)
             self._poke.clear()
+            if self.stage:                      # another challenge may have used up the budget
+                self._stop = self._stop or self.on_usage(0, 0.0)
             with suppress(RemoteError):         # the worker stops by itself after GRACE without one
                 await self._ctl(paused=self._paused(), stop=self._stop)
 
@@ -867,11 +881,14 @@ class RemoteRun:
             self._account(str(m["model"]), Usage(*(_count(m[k], 0, 1 << 40) for k in
                                                    ("input", "cache_write", "cache_read", "output"))))
         elif kind == "submit":
-            # Eager: the gate reads the evidence before the next message of the stream can add to it.
-            task = asyncio.Task(self._submit(m["id"], str(m["flag"])), loop=asyncio.get_running_loop(),
-                                eager_start=True)
+            # Judged by what the worker had when it asked. A racing stream may already have brought more.
+            task = asyncio.create_task(self._submit(m["id"], str(m["flag"]), set(self.known)))
             self.submits.add(task)
             task.add_done_callback(self.submits.discard)
+        elif kind == "admit":
+            task = asyncio.create_task(self._admit(m["id"]))
+            self.asks.add(task)
+            task.add_done_callback(self.asks.discard)
         elif kind == "session":
             self._owe(self.late)
         elif kind == "owe":
@@ -889,7 +906,10 @@ class RemoteRun:
         path, stage = evidence / f"{n}.txt", _count(m["stage"], 0, 99)
         if known is None:
             db.start_run(cid, n, stage, cmd, path)
-        if m["type"] == "start" or known and known["seen"] is not None:
+        if m["type"] == "start":
+            return
+        self.known.add(n)
+        if known and known["seen"] is not None:
             return                              # already here through a racing stage, or sent again
         output = base64.b64decode(m["output"], validate=True)
         evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -903,22 +923,26 @@ class RemoteRun:
 
     def _account(self, model: str, u: Usage) -> None:
         cid, cost, counts = self.chal.id, cost_usd(model, u, self.cfg.prices, self.stage.model), asdict(u)
-        self.total_turns += 1
         self.cost += cost
         with self.m.db.atomic():
             self._owe(self.late and u.total == 0)
             self.m.db.add_usage(cid, self.stage_no, self.stage.backend, model, turns=1, cost=cost, **counts)
         self.m.bus.emit("usage", cid, model=model, stage=self.stage_no, cost=cost, **counts)
-        self.m.bus.emit("chal", cid, turns=self.total_turns)
+        self.m.bus.emit("chal", cid, turns=sum(r["turns"] for r in self.m.db.usage(cid)))
         reason = self.on_usage(u.total, cost)
         if reason and not self._stop:
             self._stop = reason
             self._poke.set()
 
-    async def _submit(self, n: int, flag: str) -> None:
+    async def _admit(self, n: int) -> None:
+        while self._paused():
+            await self.ready.wait()
+        await self._reply(n, "", self.admit())
+
+    async def _submit(self, n: int, flag: str, known: set[int]) -> None:
         cid, reason = self.chal.id, ""
         try:
-            res = await self.m.gate.submit(cid, flag, source=self.source)
+            res = await self.m.gate.submit(cid, flag, source=self.source, known=known)
             status, text = res.status, res.text
             if status in ("correct", "already_solved"):
                 self.tools.solved.set()
@@ -927,6 +951,9 @@ class RemoteRun:
         except Exception as e:
             log.warning("gate failed: %s", type(e).__name__)
             status, text = "error", f"tool error: {type(e).__name__}"
+        await self._reply(n, status, text, reason)
+
+    async def _reply(self, n: int, status: str, text: str, reason: str = "") -> None:
         while not self.over:
             try:
                 await self._ctl(reply={"id": n, "status": status, "text": text, "reason": reason})

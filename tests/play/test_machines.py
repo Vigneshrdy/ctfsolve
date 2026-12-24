@@ -125,6 +125,42 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(name == "a" for name, _ in self.ran), 1)
         self.assertEqual(sorted(e.db.state(str(i))["status"] for i in range(4)), ["parked"] * 3 + ["waiting"])
 
+    async def test_saving_other_settings_keeps_a_reduced_limit(self):
+        m = await self.node("a", lambda model: [], cap=4)
+        e = self.engine(self.chals(1), {}, [Machine("a", m.url, 8)], local=1)
+        self.addAsyncCleanup(e.stop)
+        h = e.hosts["a"]
+        await e._check(h)
+        self.assertEqual((h.cap, h.slots), (4, 4), "the worker offers less than was configured")
+        e._limit(mock.Mock(resets_at=None), h)
+        e.cfg.look.accent = "#ff0000"
+        await e.set_config(e.cfg)
+        self.assertEqual((h.cap, h.slots), (4, 2))
+        e.cfg.machines[0].concurrency = 1
+        await e.set_config(e.cfg)
+        self.assertEqual((h.cap, h.slots), (1, 1))
+
+    async def test_what_was_spent_before_the_machine_was_lost_still_counts(self):
+        begun = asyncio.Event()
+
+        def first(model):
+            return [("run", "a"), ("run", "b"), ("run", "c"), ("run", "hang")]
+        m = await self.node("a", first, cap=1)
+        e = self.engine(self.chals(1), {}, [m], scripts=lambda model: [("run", f"s{i}") for i in range(20)])
+        e.bus.subscribe(lambda ev: begun.set() if ev.data.get("action") == "hang" else None)
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await asyncio.wait_for(begun.wait(), 10)
+        e.hosts[""].cap = e.hosts[""].slots = 1
+        await self.nodes["a"].stop()
+        async with asyncio.timeout(20):
+            while e.db.state("0")["stage"] < 2:
+                await asyncio.sleep(0.02)
+        turns = sum(u["turns"] for u in e.db.usage("0") if u["stage"] == 1)
+        self.assertEqual(self.ran[:2], [("a", HAIKU), ("", HAIKU)])
+        self.assertIn(turns, (6, 7), "one cap of six for both sessions, and a turn for the note")
+        self.assertIn("turn cap 6", [ev.data.get("reason") for ev in self.events])
+
     async def test_lost_machine_hands_its_challenge_to_another(self):
         started = asyncio.Event()
 
@@ -152,11 +188,13 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("machine a: not used: no claude CLI", " ".join(self.notices()) or "nothing was said")
 
     async def test_evidence_of_similar_ids_is_kept_apart(self):
-        chals = [Chal(cid, cid, "misc", 100, "Flag format: ctf{...}") for cid in ("7/a", "7_a")]
+        ids = ["7/a", "7_a", engine_mod.folder("7/a")]          # the last one is itself an id
+        self.assertEqual(len({engine_mod.folder(i) for i in ids}), 3)
+        chals = [Chal(cid, cid, "misc", 100, "Flag format: ctf{...}") for cid in ids]
         e = self.engine(chals, {}, [await self.node("a", lambda model: [("run", "find")])])
         await self.finish(e)
         paths = [r["evidence"] for c in chals for r in e.db.runs(c.id)]
-        self.assertEqual((len(paths) >= 4, len(set(paths))), (True, len(paths)))
+        self.assertEqual((len(paths) >= 6, len(set(paths))), (True, len(paths)))
 
     async def test_machine_without_the_image_is_not_used(self):
         m = await self.node("a", lambda model: WIN)

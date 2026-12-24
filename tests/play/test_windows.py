@@ -1,5 +1,6 @@
 """Live windows in a real tmux server that belongs to this test alone."""
 
+import asyncio
 import os
 import shutil
 import stat
@@ -80,6 +81,25 @@ class WindowsTest(unittest.TestCase):
             self.bus.emit("stage_end", "1", stage=1)
         self.assertIsNone(self.windows.attach("1"))
         self.assertIn("line 2", (self.root / "live" / "1-s1.log").read_text())
+        self.windows.stop()
+
+    def test_a_late_failure_is_reported_without_another_event(self):
+        notices = []
+        self.bus.subscribe(lambda ev: notices.append(ev) if ev.kind == "notice" else None)
+        fake = self.root / "tmux"
+        fake.write_text("#!/bin/sh\nsleep 0.2; exit 1\n")
+        fake.chmod(0o700)
+        self.windows.tmux = str(fake)
+
+        async def run():
+            self.start("1")
+            self.bus.emit("stage_end", "1", stage=1)
+            self.assertEqual(notices, [])
+            async with asyncio.timeout(5):
+                while not notices:
+                    await asyncio.sleep(0.02)
+        asyncio.run(run())
+        self.assertEqual(len(notices), 1)
         self.windows.stop()
 
 

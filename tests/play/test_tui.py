@@ -376,10 +376,31 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                         await pilot.pause(0.12)
                     self.assertEqual(len(frames) > 1, moves)
 
+    async def test_a_race_counts_as_two_sessions(self):
+        app = self.app()
+        with mock.patch.object(tui, "TICK", 60), mock.patch.object(tui, "SYNC", 60):
+            async with app.run_test(size=LARGE) as pilot:
+                await self.ready(pilot)
+                bus, board = self.fakes[-1].bus, app.screen
+
+                async def shows(text):
+                    board.tick()
+                    await pilot.pause(0.1)
+                    self.assertIn(text, "\n".join(self.seen(app)))
+                for stage in (1, 2):
+                    bus.emit("chal", "c0", status="solving", stage=stage, model="m", backend="claude")
+                await shows("2 live")
+                await shows("racing S1+S2")
+                bus.emit("stage_end", "c0", stage=1)
+                bus.emit("chal", "c0", status="waiting", stage=1)
+                await shows("1 live")               # the second model is still at it
+                bus.emit("stage_end", "c0", stage=2)
+                await shows("standby")
+
     async def test_every_captured_flag_is_announced(self):
         for size in (SMALL, LARGE):
             app = self.app()
-            with self.subTest(size=size), mock.patch.multiple(tui, CELEBRATE=0.4, CELEBRATE_BURST=0.4):
+            with self.subTest(size=size), mock.patch.multiple(tui, CELEBRATE=1.5, CELEBRATE_BURST=1.5):
                 async with app.run_test(size=size) as pilot:
                     await self.ready(pilot)
                     for i in range(2):
@@ -403,6 +424,16 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                         head = "".join(self.seen(app)[:4])
                         self.assertEqual(("20%" in head, "90%" in head, "no limit" in head),
                                          (bool(usd), bool(tokens), not usd and not tokens))
+
+    async def test_small_header_keeps_the_cents(self):
+        cfg = config.PlayConfig()
+        cfg.limits.global_usd = 0.25
+        app = self.app(cfg=cfg)
+        async with app.run_test(size=SMALL) as pilot:
+            await self.ready(pilot)
+            app.screen.tick()
+            await pilot.pause(0.2)
+            self.assertIn("/$0.25", "".join(self.seen(app)[:4]))
 
     async def test_usage_still_queued_is_not_counted_twice(self):
         app = self.app()
@@ -495,8 +526,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             for name, value in (("name", "omen"), ("url", "http://example.com:7799"), ("concurrency", "3")):
                 box = screen.query_one(f".machine-{name}", Input)
                 box.focus()
-                await pilot.pause(0.1)
-                self.assertTrue(screen.region.contains_region(box.region) and box.region.width > 3, name)
+                await self.until(pilot, lambda: screen.region.contains_region(box.region) and box.region.width > 3)
                 box.value = ""
                 await pilot.press(*value)
             await pilot.press("ctrl+s")

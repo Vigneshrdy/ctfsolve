@@ -214,6 +214,69 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         self.platform.used = 0
         self.assertEqual((await self.submit()).status, "wrong")
 
+    async def test_an_unreadable_count_after_a_limit_was_seen_sends_nothing(self):
+        """The listing still says unlimited, so its number must not be used instead."""
+        other = "lactf{another_find}"
+        self.run_cmd("x", f"{FLAG} {other}")
+        self.platform.max = 5
+        self.assertEqual((await self.submit()).status, "wrong")
+        self.platform.used = OSError()
+        for manual in (False, True):
+            self.assertEqual((await self.submit(other, manual=manual)).status, "needs_you")
+        self.assertEqual(self.platform.sent, [("1", FLAG)])
+
+    async def test_an_unanswered_submission_stays_on_record_when_the_next_try_is_not_delivered(self):
+        self.run_cmd("x", FLAG)
+        for after in (OSError(), SubmitResult(Submit.AUTH)):
+            with self.subTest(after):
+                self.db.put_submission("1", FLAG, "unproven")
+                self.start(FakePlatform(Submit.UNKNOWN, *([after] * 2 if isinstance(after, SubmitResult) else [])))
+                real = self.platform.is_solved
+
+                async def is_solved(cid):       # the platform fails right after this answer
+                    self.platform.used = after if isinstance(after, OSError) else 0
+                    return await real(cid)
+                self.platform.is_solved = is_solved
+                self.assertIn((await self.submit()).status, ("unknown", "auth"))
+                self.assertEqual(self.db.submission("1", FLAG)["status"], "unknown")
+        sent = len(self.platform.sent)
+        self.limit(5)                                           # after a restart it is no candidate for resending
+        self.platform.used, self.platform.max = 0, 5
+        self.assertEqual((await self.submit(checked=True)).status, "needs_you")
+        self.assertEqual(len(self.platform.sent), sent)
+
+    async def test_a_limit_that_appears_after_a_lost_answer_stops_the_resend(self):
+        self.run_cmd("x", FLAG)
+        self.platform.answers = [Submit.UNKNOWN, Submit.WRONG]
+        real = self.platform.is_solved
+
+        async def is_solved(cid):
+            self.platform.max = 5
+            return await real(cid)
+        self.platform.is_solved = is_solved
+        self.assertEqual((await self.submit()).status, "needs_you")
+        self.assertEqual(len(self.platform.sent), 1)
+
+    async def test_a_flag_typed_in_two_parts_is_found_wherever_it_is_cut(self):
+        forms = {"plain": FLAG, "base64": base64.b64encode(FLAG.encode()).decode(), "hex": FLAG.encode().hex()}
+        for name, text in forms.items():
+            for cut in range(4, len(text) - 3):
+                with self.subTest(name, cut=cut):
+                    cid = f"{name}{cut}"
+                    self.db.put_chal(Chal(cid, cid))
+                    self.db.set(cid, flag_re=r"lactf\{[^{}]{1,200}\}")
+                    for part in (text[:cut], text[cut:]):
+                        self.run_cmd(f"printf '%s' '{part}' >> a", "", cid=cid)
+                    self.run_cmd("decode a", FLAG, cid=cid)
+                    self.assertEqual((await self.submit(cid=cid)).status, "no_evidence")
+        self.assertEqual(self.platform.sent, [])
+
+    async def test_output_that_came_after_the_request_does_not_count(self):
+        self.run_cmd("ls", "nothing")
+        self.run_cmd("x", FLAG)
+        self.assertEqual((await self.submit(known={1})).status, "no_evidence")
+        self.assertEqual((await self.submit(known={1, 2})).status, "wrong")
+
     async def test_a_limit_seen_at_the_submission_holds_the_other_candidates(self):
         other = "lactf{another_find}"
         self.run_cmd("x", f"{FLAG} {other}")

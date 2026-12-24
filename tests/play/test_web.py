@@ -290,6 +290,24 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
 
     # content -----------------------------------------------------------------------------------
 
+    async def test_a_candidate_is_hidden_from_the_moment_it_is_known(self):
+        await self.login()
+        db, bus = self.ctl.db, self.ctl.bus
+        await self.call("GET", "/api/state?chal=c2")            # the list of candidates is read here
+        with mock.patch.object(web, "SYNC", 1e9):
+            self.web._dirty = False
+            db.put_submission("c1", "flag{sw0rdfish_9}", "unproven")
+            bus.emit("log", "c2", text="the other one says sw0rdfish_9 here")       # the submit event comes later
+            body = str((await self.call("GET", "/api/state?chal=c2")).json())
+        self.assertIn("the other one says", body)
+        self.assertNotIn("sw0rdfish", body)
+
+    async def test_works_without_the_linux_socket_option(self):
+        with mock.patch.object(web.socket, "TCP_USER_TIMEOUT", 9999):
+            self.assertEqual((await self.call("GET", "/login")).code, 200)
+        with mock.patch.object(web, "socket", mock.Mock(spec=["IPPROTO_TCP"], IPPROTO_TCP=6)):
+            self.assertEqual((await self.call("GET", "/login")).code, 200)
+
     async def test_snapshot(self):
         await self.login()
         db, bus = self.ctl.db, self.ctl.bus
@@ -299,7 +317,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
             db.add_usage(cid, 2, "claude", "some-model", turns=3, input=10, cache_write=20, cache_read=30, output=40,
                          cost=0.5)
         bus.emit("score", name="team", score=150, rank=4)
-        bus.emit("chal", "c1", action="curl http://web/", turns=7)
+        bus.emit("chal", "c1", action="curl http://web/", turns=2)     # a racing session is behind
         bus.emit("run", "c1", cmd="id", exit_code=0, chars=9, preview="uid=0")
         bus.emit("log", "c1", text="looking at the login form")
         bus.emit("notice", level="warn", text="rate limited")
@@ -309,7 +327,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
                                      "download": ""})
         rows = {r["id"]: r for r in d["rows"]}
         self.assertEqual(len(rows), 3)
-        for k, v in {"name": "Baby web", "status": "solving", "stage": 2, "model": "some-model", "turns": 7,
+        for k, v in {"name": "Baby web", "status": "solving", "stage": 2, "model": "some-model", "turns": 3,
                      "tokens": 100, "note": "tried sqlmap", "action": "$ id"}.items():
             self.assertEqual(rows["c1"][k], v)
         self.assertNotIn("note", rows["c3"])

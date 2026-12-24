@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 
 from .bus import Bus, Event
@@ -24,6 +26,7 @@ class Windows:
         self.running: dict[tuple[str, int], Path] = {}      # (challenge, stage) -> transcript; two while racing
         self.open: dict[tuple[str, int], str] = {}          # -> tmux window id; a name like "1" would mean an index
         self.failed = self.told = False
+        self.loop: asyncio.AbstractEventLoop | None = None
         self.pool = ThreadPoolExecutor(1, "tmux")
         self._off = bus.subscribe(self._on_event)
 
@@ -43,6 +46,8 @@ class Windows:
         d, text = ev.data, ""
         key = ev.chal_id, d.get("stage")
         if ev.kind == "chal" and d.get("backend"):          # a session starts
+            with suppress(RuntimeError):
+                self.loop = asyncio.get_running_loop()
             path = self.running[key] = self.live / f"{folder(ev.chal_id)}-s{key[1]}.log"
             self.pool.submit(self._open, key, path)
         if ev.kind == "run":
@@ -62,6 +67,9 @@ class Windows:
                     f.write(clean(text) + "\n")
         if ev.kind == "stage_end" and self.running.pop(key, None):
             self.pool.submit(self._close, key)
+        self._tell()
+
+    def _tell(self) -> None:
         if self.failed and not self.told:
             self.told = True
             self.bus.emit("notice", level="warn", text="no live worker windows: tmux is missing or does not start; "
@@ -76,6 +84,9 @@ class Windows:
             self.open[key] = window
         else:
             self.failed = True
+            if self.loop:
+                with suppress(RuntimeError):        # closed: the run is over
+                    self.loop.call_soon_threadsafe(self._tell)
 
     def _close(self, key: tuple[str, int]) -> None:
         if window := self.open.pop(key, ""):

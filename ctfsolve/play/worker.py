@@ -8,17 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import hashlib
+import inspect
 import json
 import os
 import secrets
 import stat
 import time
-from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from typing import Callable
 
 from . import prompts
@@ -93,13 +93,12 @@ def open_plain(path: Path) -> int:
     return found
 
 
-_staging: dict[Path, Lock] = defaultdict(Lock)
-
-
 def stage_files(chal: Chal, work: Path) -> None:
     """Copy attachments to /work: all of them at first, later only new ones. What the solver changed stays. A file
     appears under its name only when it is complete."""
-    with _staging[work]:        # a cancelled session does not stop its copying thread
+    # A cancelled session does not stop its copying thread, not even once another process resumes the run.
+    with open(work.with_name(work.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         _stage_files(chal, work)
 
 
@@ -270,24 +269,57 @@ class StageRun:
 
     def __init__(self, chal: Chal, stage: Stage, stage_no: int, tools: Tools, server: ToolServer, db: DB, bus: Bus,
                  make_session: Callable[[Stage, str, str], Session], on_usage: Callable[[int, float], str],
-                 used: tuple[int, float] = (0, 0.0), admit: Callable[[], str] = lambda: ""):
+                 used: tuple[int, float] = (0, 0.0), admit: Callable = lambda: ""):
         self.chal, self.stage, self.stage_no, self.tools = chal, stage, stage_no, tools
-        self.admit = admit                  # why no session may start now, or ""
+        self.admit = admit                  # why no request may start now, or ""; plain or async
+        self.held = ""                      # what it said when it stopped a request of this session
+        self.hints: set[asyncio.Task] = set()
         self.unpriced = False
         self.server, self.db, self.bus, self.make_session = server, db, bus, make_session
         self.on_usage = on_usage            # (tokens, usd) -> reason to stop, or ""
         self.session: Session | None = None
         self.turns, self.cost = used        # already spent on this attempt before an interruption
-        self.total_turns = sum(r["turns"] for r in db.usage(chal.id))
         self.unreported = False             # requests were made whose tokens we have not been told
-        self.ref = secrets.token_hex(8)
+        self.ref = f"{chal.id}/{stage_no}/{secrets.token_hex(8)}"
         self.last_text = ""
 
     async def hint(self, text: str) -> bool:
+        """Every hint can start one more paid request, so a paused run delivers it when it goes on."""
         if self.session is None or self.tools.stop_reason:
+            return False
+        if self.tools.ready and not self.tools.ready.is_set():
+            task = asyncio.create_task(self._deliver(text))
+            self.hints.add(task)
+            task.add_done_callback(self.hints.discard)
+            return True
+        return await self._deliver(text)
+
+    async def _deliver(self, text: str) -> bool:
+        if await self._admission() or self.session is None or self.tools.stop_reason:
             return False
         await self.session.send(prompts.operator_hint(text))
         return True
+
+    async def _admission(self) -> str:
+        """Waits while the run is paused; then why nothing may start, or ""."""
+        ready = self.tools.ready
+        while True:
+            if ready:
+                await ready.wait()
+            why = self.admit()
+            if inspect.isawaitable(why):
+                why = await why
+            if why or not ready or ready.is_set():
+                return why
+
+    async def _may_send(self) -> bool:
+        """Asked by sessions that start one process per message, also for a hint that waited for the last answer."""
+        if self.tools.stop_reason:
+            return False
+        self.held = await self._admission()
+        if self.held or self.tools.stop_reason:
+            return False
+        return self._owe(True) if getattr(self.session, "late_usage", False) else True
 
     async def run(self, first_message: str) -> StageResult:
         if self.tools.solved.is_set():
@@ -295,7 +327,7 @@ class StageRun:
         self._check_caps(0)
         if self.tools.stop_reason:
             return self._failed()
-        key, url = self.server.register(self.tools)
+        key, url = self.server.register(self._tool)
         self.session = self.make_session(self.stage, prompts.SYSTEM, url)
         solved = asyncio.create_task(self.tools.solved.wait())
         talk = asyncio.create_task(self._talk(first_message))
@@ -307,13 +339,24 @@ class StageRun:
                 return StageResult("solved")
             return talk.result()
         finally:
-            for t in (solved, talk):
+            ends = (solved, talk, *self.hints)
+            for t in ends:
                 t.cancel()
-            await asyncio.gather(solved, talk, return_exceptions=True)
+            await asyncio.gather(*ends, return_exceptions=True)
             await self.server.unregister(key)
             session, self.session = self.session, None
             await session.close()
             self.db.settle(self.ref)
+
+    async def _tool(self, name: str, args: dict) -> str:
+        """The reply makes the model go on, so it waits for the end of a pause and heeds a budget that others used up."""
+        text = await self.tools(name, args)
+        if self.tools.ready:
+            await self.tools.ready.wait()
+        if not self.tools.solved.is_set() and prompts.HANDOFF not in text and (stop := self.on_usage(0, 0.0)):
+            self.tools.end(stop)
+            return f"{text}\n{prompts.HANDOFF}"
+        return text
 
     def _owe(self, on: bool) -> bool:
         """Keep the global budget honest, even after a crash: until told, assume the rest of the stage gets spent.
@@ -324,15 +367,15 @@ class StageRun:
         return left > 0
 
     async def _talk(self, first_message: str) -> StageResult:
-        if late := getattr(self.session, "late_usage", False):
-            self.session.sending = lambda: self._owe(True)      # also for a hint that waited for the previous answer
-        ready = self.tools.ready
-        while ready and not ready.is_set():
-            await ready.wait()
-        if why := self.admit():             # nothing awaits between this check and the start
+        self.session.sending = self._may_send
+        if why := await self._admission():
             return StageResult("held", reason=why)
-        self._owe(late)
+        self._owe(getattr(self.session, "late_usage", False))
         await self.session.start(first_message)
+        if self.held:
+            return StageResult("held", reason=self.held)
+        if self.tools.stop_reason:
+            return self._failed()
         nudges = NUDGES
         asked_at, last_turn = None, 0       # when the handoff note was requested, and how long it may take
         events = self.session.events().__aiter__()
@@ -361,6 +404,8 @@ class StageRun:
                     self.last_text = ev.text
                 if self.tools.stop_reason:
                     return self._failed()
+                if self.held:
+                    return StageResult("held", self.note(), self.held)
                 if m := prompts.MISSING.match(ev.text):
                     self.tools.end("missing: " + clean(m[1])[:200])
                     return self._failed()
@@ -368,6 +413,8 @@ class StageRun:
                     self.tools.end("gave up")
                     return self._failed()
                 nudges -= 1
+                if why := await self._admission():
+                    return StageResult("held", self.note(), why)
                 self._owe(getattr(self.session, "late_usage", False))
                 await self.session.send(prompts.NUDGE)
             elif isinstance(ev, RateLimited):
@@ -386,12 +433,13 @@ class StageRun:
     def _account(self, t: Turn) -> None:
         u, s = t.usage, self.stage
         self.turns += 1
-        self.total_turns += 1
         cost = cost_usd(t.model, u, self.tools.cfg.prices, s.model)
         self.cost += cost
         with self.db.atomic():              # a crash must not lose both the reservation and what replaces it
             if getattr(self.session, "late_usage", False):
                 self._owe(u.total == 0)
+            if t.estimated:
+                self.db.put("estimated_output", self.db.get("estimated_output", 0) + t.estimated)
             self.db.add_usage(self.chal.id, self.stage_no, s.backend, t.model, turns=1, input=u.input,
                               cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
         if price(t.model, self.tools.cfg.prices) is None:
@@ -401,7 +449,8 @@ class StageRun:
             self.unpriced = True
         self.bus.emit("usage", self.chal.id, model=t.model, stage=self.stage_no, input=u.input,
                       cache_write=u.cache_write, cache_read=u.cache_read, output=u.output, cost=cost)
-        self.bus.emit("chal", self.chal.id, turns=self.total_turns)
+        # Counted in the database: a racing session adds to the same total.
+        self.bus.emit("chal", self.chal.id, turns=sum(r["turns"] for r in self.db.usage(self.chal.id)))
         if t.text.strip():
             self.last_text = t.text
             self.bus.emit("log", self.chal.id, stage=self.stage_no, text=clean(t.text).strip()[:1000])

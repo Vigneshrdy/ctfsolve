@@ -112,14 +112,15 @@ def has_evidence(runs, flag: str, description: str = "", triaged: bool = False) 
     long_body = len(body) >= MIN_BODY
     needle, body_bytes = flag.encode(), body.encode()
     literal = body if long_body else flag
-    fragments = _Pieces(_GLUE.sub("", literal))
-    encoded = [(plain, form, _Pieces(form)) for plain, form in _encodings(literal)]
+    wholes = dict.fromkeys((literal, flag))     # a piece may hold the prefix and too little of the body to notice
+    fragments = [_Pieces(_GLUE.sub("", text)) for text in wholes]
+    encoded = [(plain, form, _Pieces(form)) for text in wholes for plain, form in _encodings(text)]
     typed = body_seen = False
     started, shown = list(runs), [description.encode()]
     for r in sorted((r for r in started if r["seen"] is not None), key=lambda r: (r["seen"], r["n"])):
         while started and started[0]["n"] <= r["seen"]:
             cmd = started.pop(0)["cmd"]
-            typed = typed or fragments.add(_GLUE.sub("", cmd)) or any(
+            typed = typed or any([pieces.add(_GLUE.sub("", cmd)) for pieces in fragments]) or any(
                 [pieces.add(plain(cmd.encode())) and not _shown(plain, form, shown) for plain, form, pieces in encoded])
         try:
             out = _ANSI.sub(b"", Path(r["evidence"]).read_bytes())
@@ -154,8 +155,9 @@ class Gate:
         self._callbacks.append(fn)
 
     async def submit(self, cid: str, raw: str, *, source: str, manual: bool = False,
-                     checked: bool = False) -> GateResult:
-        """`manual`: the operator decided to send it. `checked`: it passed the checks before an interruption."""
+                     checked: bool = False, known: set[int] | None = None) -> GateResult:
+        """`manual`: the operator decided to send it. `checked`: it passed the checks before an interruption.
+        `known`: the commands whose output existed when it was proposed, if that was not just now."""
         flag = normalize(raw)
         chal = self.db.chal(cid)
         if chal is None or not flag or len(flag) > MAX_FLAG or not flag.isprintable():
@@ -173,7 +175,7 @@ class Gate:
                 self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: the description shows this flag as an example. "
                                     "Find the real one.")
-            runs = self.db.runs(cid)
+            runs = [r if known is None or r["n"] in known else dict(r) | {"seen": None} for r in self.db.runs(cid)]
             if CODE.search(flag) and await asyncio.to_thread(_from_triage, runs, flag):
                 self._propose(cid, flag, source)
                 return self._reject(cid, flag, "no_evidence", "Not sent: this looks like a piece of source code. "
@@ -237,6 +239,9 @@ class Gate:
             chal = self.db.chal(cid)
             # The platform's counter lags behind ours between polls and includes teammates; trust the higher one.
             used = max(self.db.get(used_key, 0), chal.attempts)
+            prior = self.db.submission(cid, flag)
+            # What stays on record if this try is not delivered: an earlier one may still have been.
+            unsent = prior["status"] if prior and prior["status"] in (*UNCERTAIN, ABANDONED) else "queued"
             # Read before every request: the organizers can change the limit. Nothing is sent without an answer.
             answer = await self._attempts(cid)
             if answer is None and unread < MAX_UNKNOWN:
@@ -247,11 +252,13 @@ class Gate:
                     await self.sleep(10 * 2 ** unread)
                     unread += 1
                 continue
-            if answer is None and not self.limited(cid):
-                self.db.put_submission(cid, flag, "queued", source)
+            if answer is None and self.limited(cid):
+                return self._hold(cid, flag, source, "unknown number of attempts left", "enter it on the platform")
+            if answer is None:
+                self.db.put_submission(cid, flag, unsent, source)
                 return self._reject(cid, flag, Submit.UNKNOWN.value, "Not sent: the platform does not answer. The flag is "
                                     "saved; submit the same flag again later.")
-            now, limit = answer or (None, None)
+            now, limit = answer
             if limit is not None:
                 self.db.put(f"gate:limit:{cid}", limit)
             if limit := chal.max_attempts if limit is None else limit:
@@ -259,6 +266,9 @@ class Gate:
                 left = "unknown number of" if now is None else max(limit - used, 0)
                 if now is None or left <= 1:        # the last one is never used from here, not even by hand
                     return self._hold(cid, flag, source, f"{left} attempt(s) left", "enter it on the platform")
+                lost = unsent != "queued" or any(r["status"] in UNCERTAIN for r in self.db.submissions(cid))
+                if lost and (unknowns or not manual):       # sent while no limit was known
+                    return self._hold(cid, flag, source, NO_ANSWER, "send it with f")
 
             # Durable before sending: a crash from here on leaves a row that forces a solved check.
             self.db.put(used_key, used + 1)
@@ -297,7 +307,7 @@ class Gate:
 
             # Not delivered: neither an attempt nor a wrong answer.
             self.db.put(used_key, used)
-            self.db.put_submission(cid, flag, "queued", source)
+            self.db.put_submission(cid, flag, unsent, source)
             if res.status is Submit.AUTH:
                 if not reconnected:
                     reconnected = True

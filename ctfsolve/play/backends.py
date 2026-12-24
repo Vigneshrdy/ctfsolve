@@ -17,7 +17,7 @@ import tempfile
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Callable, Protocol
+from typing import AsyncIterator, Awaitable, Callable, Protocol
 
 from .config import Stage
 
@@ -51,6 +51,7 @@ class Turn:
     model: str
     text: str = ""
     stop_reason: str = ""
+    estimated: int = 0          # part of the output that no backend reported
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,7 @@ class ClaudeSession:
     def __init__(self, stage: Stage, system: str, mcp_url: str, binary: str = "claude"):
         self.stage, self.system, self.mcp_url, self.binary = stage, system, mcp_url, binary
         self.cli = CLIProcess()
+        self.sending: Callable[[], Awaitable[bool]] | None = None   # asked before the first message
 
     def argv(self) -> list[str]:
         d = self.cli.dir
@@ -176,7 +178,8 @@ class ClaudeSession:
         env = child_env({"MCP_TOOL_TIMEOUT": "86400000", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                          "MAX_MCP_OUTPUT_TOKENS": "50000"})
         await self.cli.spawn(self.argv(), env, stdin=True)
-        await self.send(message)
+        if self.sending is None or await self.sending():        # a pause may have begun while the process started
+            await self.send(message)
 
     async def send(self, message: str) -> None:
         await self.cli.write_json({"type": "user", "message": {"role": "user", "content": message}})
@@ -186,16 +189,18 @@ class ClaudeSession:
         model, text, stop = self.stage.model, "", ""
         written = None      # characters of the message being received, thinking included; None between messages
 
-        def turn(output: int) -> Turn:
+        def turn(received: int = 0) -> Turn:
+            told = usage.get("output_tokens", 0)
+            output = max(told, received // 4)
             return Turn(Usage(usage.get("input_tokens", 0), usage.get("cache_creation_input_tokens", 0),
-                              usage.get("cache_read_input_tokens", 0), output), model, text, stop)
+                              usage.get("cache_read_input_tokens", 0), output), model, text, stop, output - told)
 
         async for ev in self.cli.lines():
             kind = ev.get("type")
             starts = (ev.get("event") or {}).get("type") == "message_start"
             if written is not None and (starts or kind == "result"):    # the CLI gave this one up and tries again
                 stop = "aborted"
-                yield turn(max(usage.get("output_tokens", 0), written // 4))
+                yield turn(written)
                 written = None
             if kind == "stream_event":
                 inner = ev.get("event", {})
@@ -212,7 +217,7 @@ class ClaudeSession:
                     stop = inner.get("delta", {}).get("stop_reason") or ""
                 elif inner.get("type") == "message_stop":
                     written = None
-                    yield turn(usage.get("output_tokens", 0))
+                    yield turn()
             elif kind == "system" and ev.get("subtype") == "thinking_tokens" and written is not None:
                 written += 4 * ev.get("estimated_tokens_delta", 0)
             elif kind == "rate_limit_event":
@@ -230,6 +235,9 @@ class ClaudeSession:
                     yield Done("")
                 else:
                     yield Failed(f"{ev.get('subtype')} {status or ''} {body[:200]}".strip())
+        if written is not None:             # it died in the middle of a message, which was paid for all the same
+            stop = "aborted"
+            yield turn(written)
         yield Failed("claude exited: " + " ".join(self.cli.stderr)[-300:])
 
     async def close(self) -> None:
@@ -248,7 +256,7 @@ class _TurnBasedSession:
         self.inbox: asyncio.Queue[str] = asyncio.Queue()
         self.sid = ""
         self.text = ""
-        self.sending: Callable[[], bool] = lambda: True     # called before each request that costs money; False: no
+        self.sending: Callable[[], Awaitable[bool]] | None = None   # asked before each request that costs money
 
     def command(self) -> tuple[list[str], dict[str, str]]:
         raise NotImplementedError
@@ -265,12 +273,16 @@ class _TurnBasedSession:
     async def events(self) -> AsyncIterator[SessionEvent]:
         while True:
             message = await self.inbox.get()
-            if not self.sending():
+            if self.sending and not await self.sending():
                 yield Done(self.text)
                 return
             self.text, answered = "", False
             argv, env = self.command()
             await self.cli.spawn(argv, child_env(env), stdin=True)
+            if self.sending and not await self.sending():       # it changed while the process started
+                await self.cli.close()
+                yield Done(self.text)
+                return
             self.cli.proc.stdin.write(message.encode())
             await self.cli.proc.stdin.drain()
             self.cli.proc.stdin.close()

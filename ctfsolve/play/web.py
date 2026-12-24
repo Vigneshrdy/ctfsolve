@@ -116,6 +116,12 @@ def hide(text: str, known: list[str]) -> str:
     return text
 
 
+def _forms(flags) -> list[str]:
+    """What to hide of these flags: each one and its body. Shorter strings would blank out ordinary text."""
+    found = {s for f in flags for s, least in ((f, 4), (body_of(f), 6)) if len(s) >= least}
+    return sorted(found, key=len, reverse=True)
+
+
 class Scrub:
     """Removes known candidates of one challenge and everything that looks like a flag."""
 
@@ -124,11 +130,7 @@ class Scrub:
         if chal:
             hints = [str(h.get("content") or "") for h in chal.hints]
             self.own = _own_pattern(db.state(chal.id)["flag_re"], "\n".join([chal.description, *hints]))
-            found = set()
-            for row in db.submissions(chal.id):
-                # shorter strings would blank out ordinary text
-                found |= {s for s, least in ((row["flag"], 4), (body_of(row["flag"]), 6)) if len(s) >= least}
-            self.known = sorted(found, key=len, reverse=True)
+            self.known = _forms(row["flag"] for row in db.submissions(chal.id))
 
     def __call__(self, value: object, limit: int = 300) -> str:
         text = clean(str(value)[:limit * 4 + 4000])
@@ -158,7 +160,7 @@ class WebDashboard:
         self._head: tuple[int, dict] = (0, {})
         self._rows: dict[str, tuple[int, dict]] = {}
         self._cids: dict[str, str] = {}                     # public id -> challenge id
-        self._live: dict[str, dict] = {}                    # action, turns and model, which only events carry
+        self._live: dict[str, dict] = {}                    # action and model, which only events carry
         self._logs: dict[str, deque[dict]] = {}
         self._feed: deque[dict] = deque(maxlen=FEED_LINES)
         self._known: list[str] = []                         # candidates of all challenges, for the feed
@@ -248,9 +250,9 @@ class WebDashboard:
             self._dirty = True
         if ev.kind == "chal" and chal:
             live = self._live.setdefault(cid, {})
-            for k in ("action", "turns", "model"):
+            for k in ("action", "model"):
                 if d.get(k) is not None:
-                    live[k] = int(d[k]) if k == "turns" else scrub(d[k])
+                    live[k] = scrub(d[k])
             if d.get("reason") or d.get("status") == Status.NEEDS_YOU.value:
                 status = scrub(d.get("status", ""), 30)
                 self._feed.append(line(f"{who}: {status.replace('_', ' ')}. {scrub(d.get('reason', ''))}",
@@ -296,21 +298,19 @@ class WebDashboard:
             sums[2] += u["turns"]
             sums[3] = u["model"]
         solved = 0
-        known: set[str] = set()
         chals, rows = db.chals(), {}
         self._cids = {public_id(c.id): c.id for c in chals}
         for c in chals:
             s, scrub, live = db.state(c.id), Scrub(db, c), self._live.get(c.id, {})
-            known.update(scrub.known)
             tokens, cost, turns, model = usage.get(c.id, (0, 0.0, 0, ""))
             solved += s["status"] == Status.SOLVED.value
             rows[c.id] = {
                 "id": public_id(c.id), "name": scrub(c.name, 120), "category": scrub(c.category, 30),
                 "points": c.points, "status": s["status"], "stage": s["stage"],
-                "model": scrub(live.get("model") or model, 60), "turns": live.get("turns", turns), "tokens": tokens,
+                "model": scrub(live.get("model") or model, 60), "turns": turns, "tokens": tokens,
                 "cost": round(cost, 4), "action": scrub(live.get("action", "")), "reason": scrub(s["reason"]),
                 "note": scrub(s["note"], 4000)}
-        self._known = sorted(known, key=len, reverse=True)
+        self._known = _forms(db.flags())
         for cid, row in rows.items():            # a flag of one challenge can appear in the text of another
             row |= {k: hide(row[k], self._known) for k in ("name", "category", "model", "action", "reason", "note")}
             if cid not in self._rows or self._rows[cid][1] != row:
@@ -326,6 +326,8 @@ class WebDashboard:
 
     def _message(self, since: int, pid: str) -> bytes:
         """What changed after `since`; everything for 0. Lines are scrubbed again: a candidate may be known only now."""
+        if _forms(self.ctl.db.flags()) != self._known:      # proposed since the last update
+            self._sync()
         out: dict = {"seq": self._seq}
         if self._head[0] > since:
             out["head"] = self._head[1]
@@ -349,7 +351,8 @@ class WebDashboard:
         self._connections.add(task)
         writer.transport.set_write_buffer_limits(0)        # drain() then means "all sent"
         try:
-            writer.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 30_000)
+            with contextlib.suppress(AttributeError, OSError):      # Linux only; the deadlines below work everywhere
+                writer.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 30_000)
             try:
                 async with asyncio.timeout(READ_SECONDS):
                     method, target, headers, body = await self._read(reader)

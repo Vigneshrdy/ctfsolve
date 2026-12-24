@@ -158,6 +158,10 @@ class DB:
     def submissions(self, cid: str) -> list[sqlite3.Row]:
         return self.con.execute("SELECT * FROM submission WHERE chal_id=? ORDER BY id", (cid,)).fetchall()
 
+    def flags(self) -> list[str]:
+        """Everything ever proposed, for any challenge."""
+        return [r["flag"] for r in self.con.execute("SELECT DISTINCT flag FROM submission")]
+
     # usage ------------------------------------------------------------------------
     def add_usage(self, cid: str, stage: int, backend: str, model: str, *, turns: int, input: int,
                   cache_write: int, cache_read: int, output: int, cost: float) -> None:
@@ -182,7 +186,9 @@ class DB:
     def settle(self, key: str) -> None:
         """The session is gone and never reported: count its reservation as spent."""
         with self.atomic():
-            self.put("unreported_usd", self.get("unreported_usd", 0.0) + self.get("reserved", {}).get(key, 0.0))
+            if usd := self.get("reserved", {}).get(key, 0.0):
+                self.put("unreported_usd", self.get("unreported_usd", 0.0) + usd)
+                self.put("unreported", self.get("unreported", {}) | {key: usd})     # challenge/stage/session: at most this
             self.reserve(key, 0)
 
     # run-wide values --------------------------------------------------------------

@@ -92,6 +92,22 @@ class ClaudeTest(SessionBase):
         self.assertEqual(got[0].usage.cache_read, 900)
         self.assertIsInstance(got[3], Failed)
 
+    async def test_a_message_cut_off_by_the_end_of_the_process_is_counted(self):
+        got = await self.collect(await self.start(*self.stream()[:2]), 2)
+        self.assertEqual((got[0].usage.input, got[0].usage.cache_read, got[0].stop_reason), (2, 900, "aborted"))
+        self.assertIsInstance(got[1], Failed)
+
+    async def test_only_what_was_not_reported_counts_as_estimated(self):
+        thinking = {"type": "system", "subtype": "thinking_tokens", "estimated_tokens_delta": 100}
+        for reported, estimated in ((40, 60), (150, 0)):
+            with self.subTest(reported):
+                (self.home / "calls.jsonl").unlink(missing_ok=True)
+                got = await self.collect(await self.start(self.stream()[0], thinking, *self.stream(reported)[2:3]), 2)
+                self.assertEqual((got[0].usage.output, got[0].estimated), (max(100, reported), estimated))
+        (self.home / "calls.jsonl").unlink()
+        got = await self.collect(await self.start(*self.stream()), 2)
+        self.assertEqual((got[0].usage.output, got[0].estimated), (40, 0))
+
     async def test_isolated_child_and_required_flags(self):
         s = await self.start(*self.stream())
         private = s.cli.dir
@@ -193,7 +209,7 @@ class CodexTest(SessionBase):
         self.out(2, done)
         s = CodexSession(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
         seen = []
-        s.sending = lambda: seen.append("sending") or len(seen) < 6
+        s.sending = mock.AsyncMock(side_effect=lambda: seen.append("sending") or True)
         await s.start("one")
         await s.send("hint")
         async with asyncio.timeout(20):
@@ -202,13 +218,13 @@ class CodexTest(SessionBase):
                 if seen[-1] == "Done":
                     break
         await s.close()
-        self.assertEqual(seen, ["sending", "Turn", "sending", "Turn", "Done"])
+        self.assertEqual(seen, ["sending", "sending", "Turn"] * 2 + ["Done"], "asked again once the process runs")
 
     async def test_a_request_that_may_not_be_paid_is_not_sent(self):
         self.out(1, {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
         s = CodexSession(Stage("codex", "gpt-x"), "S", "http://x/k", self.stub())
-        allowed, seen = [True, False], []
-        s.sending = lambda: allowed.pop(0)
+        allowed, seen = [True, True, False], []
+        s.sending = mock.AsyncMock(side_effect=lambda: allowed.pop(0))
         await s.start("one")
         await s.send("hint")
         async with asyncio.timeout(20):

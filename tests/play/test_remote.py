@@ -215,7 +215,7 @@ class StageTest(Base):
         (locked / "f").write_text("")
         locked.chmod(0o500)
         await self.machine.drop(self.chal.id)
-        self.assertEqual([p.name for p in (self.root / "worker").iterdir()], ["nonces"])
+        self.assertEqual([p.name for p in (self.root / "worker").iterdir()], ["nonces.sqlite"])
 
     async def test_evidence_lost_with_a_connection_arrives_with_the_next_stage(self):
         """Otherwise a flag typed in the lost command would later look like a finding."""
@@ -291,6 +291,43 @@ class StageTest(Base):
         res = await self.stage([("run", "find"), ("submit", FLAG), ("run", "x")]).run("go")
         self.assertEqual(res.outcome, "needs_you", res)
         self.assertIn("1 attempt(s) left", res.reason)
+
+    async def test_evidence_of_a_faster_stream_does_not_answer_an_older_request(self):
+        """Stream B delivers command 1 before the request that A made earlier arrives."""
+        run = {"type": "run", "n": 1, "stage": 2, "cmd": "find", "exit_code": 0, "seen": 1,
+               "output": base64.b64encode(OUTPUTS["find"]).decode()}
+        a, b = self.stage([]), self.stage([], SONNET, 2)
+        b._replay("run", run)
+        a._replay("submit", {"type": "submit", "id": 1, "flag": FLAG})
+        await asyncio.wait(a.submits)
+        self.assertEqual(self.platform.sent, [])
+        a._replay("run", run)
+        a._replay("submit", {"type": "submit", "id": 2, "flag": FLAG})
+        a.over = True                           # nobody to answer
+        await asyncio.wait(a.submits)
+        self.assertEqual(self.platform.sent, [(self.chal.id, FLAG)])
+
+    async def test_turns_of_racing_sessions_add_up(self):
+        a, b = self.stage([]), self.stage([], SONNET, 2)
+        for run in (a, b, a):
+            run._account(HAIKU, Usage(1, 0, 0, 1))
+        self.assertEqual([e.data["turns"] for e in self.events if "turns" in e.data], [1, 2, 3])
+
+    async def test_the_orchestrator_admits_every_request_of_a_worker(self):
+        why, ready = [""], asyncio.Event()
+        ready.set()
+        run = self.stage([("say", "a"), ("say", "b")], admit=lambda: why[0], ready=ready)
+        real = FakeSession.events
+
+        async def events(session):
+            async for ev in real(session):
+                if type(ev).__name__ == "Done":
+                    why[0] = "global budget $1.00 reached"      # by another session
+                yield ev
+        with mock.patch.object(FakeSession, "events", events):
+            res = await run.run("go")
+        self.assertEqual((res.outcome, res.reason), ("held", why[0]))
+        self.assertEqual(len(self.sessions[0].messages), 1, "no second request")
 
     async def test_a_new_attachment_reaches_the_kept_directory(self):
         await self.machine.triage(self.chal, [], pattern=PATTERN)
@@ -416,7 +453,8 @@ class RefusalTest(Base):
         self.assertEqual(await self.post(when=time.time() + 1000), 401)
         self.assertEqual(await self.post(target="100.64.0.9|1"), 401)       # signed for another worker
         self.assertEqual(await self.post(sent=b"[]"), 401)
-        self.node._nonces.clear()
+        self.node._nonces.execute("DELETE FROM nonce")
+        self.node._nonces.commit()
         self.assertEqual(await self.post(), 200)
         self.assertEqual(await self.post(), 401)                            # same nonce again
 
@@ -470,13 +508,94 @@ class RefusalTest(Base):
         with mock.patch.object(remote, "MAX_LINE", 1000):
             self.assertEqual((await self.stage([("run", "big")]).run("go")).outcome, "error")
 
+    async def test_a_complete_oversized_line_is_refused(self):
+        """However the transport cuts it, and before it is authenticated."""
+        async def chunks(_):
+            yield b"x" * 2000 + b"\n"
+        with mock.patch.object(remote, "MAX_LINE", 1000), mock.patch.object(httpx.Response, "aiter_raw", chunks), \
+                mock.patch.object(remote, "_unseal", side_effect=AssertionError("was read")):
+            with self.assertRaisesRegex(RemoteError, "oversized"):
+                await self.machine.health()
+
+    async def test_a_consumer_that_stalls_ends_the_job(self):
+        job = remote._Job("a" * 32, 1, None)
+        job.task = mock.Mock()
+        with mock.patch.object(remote, "MAX_QUEUED", 10_000):
+            for _ in range(100):
+                job.send("log", text="x" * 1000)
+        job.task.cancel.assert_called_once()
+        self.assertLessEqual(job.queued, 10_000)
+
+    async def test_missed_commands_are_not_piled_up_in_memory(self):
+        real, drop = RemoteMachine._lines, True
+
+        async def lossy(machine, path, *a, **kw):
+            async for m in real(machine, path, *a, **kw):
+                if drop and path == "/stage" and m["type"] in ("start", "run"):
+                    raise RemoteError("lost")
+                yield m
+        cmds = [f"echo {i} " + "x" * 3000 for i in range(4)]
+        with mock.patch.object(RemoteMachine, "_lines", lossy):
+            await self.stage([("run", "one")]).run("go")
+            place, = self.node.places.values()
+            key, = self.node.places
+            for cmd in cmds:                    # finished while nobody was listening
+                n = place.db.next_run(key)
+                path = place.evidence / f"{n}.txt"
+                path.write_text("out")
+                place.db.add_run(key, n, 1, cmd, 0, path)
+            drop = False
+            with mock.patch.object(remote, "MAX_QUEUED", 5000):
+                res = await self.stage([("say", "a"), ("say", "b")]).run("go")
+        self.assertEqual(res.outcome, "failed", res)
+        self.assertEqual([r["cmd"] for r in self.db.runs(self.chal.id)][-4:], cmds)
+        self.assertTrue(all(r["seen"] for r in self.db.runs(self.chal.id)[-4:]))
+
+    async def test_a_budget_used_up_by_others_reaches_a_worker_between_turns(self):
+        why = [""]
+        run = self.stage([("run", "a"), ("run", "hang")], on_usage=lambda t, c: why[0])
+        slow = asyncio.Event()
+
+        async def ex(box, cmd, timeout=60):
+            if cmd == "hang":
+                await slow.wait()
+            return await FakeBox.exec(box, "echo x")
+        with mock.patch.object(Box, "exec", ex):
+            task = asyncio.create_task(run.run("go"))
+            await self.until(lambda: any(e.data.get("action") == "hang" for e in self.events))
+            why[0] = "global budget $1.00 reached"
+            await self.until(lambda: next(iter(self.node.jobs.values())).stop)
+            slow.set()
+            res = await task
+        self.assertEqual((res.outcome, res.reason), ("failed", why[0]))
+        self.assertIn("STAGE OVER", self.sessions[0].messages[-1])
+
+    async def test_outputs_wait_on_disk(self):
+        kept = []
+        real = remote._Job.send
+        with mock.patch.object(remote._Job, "send", lambda job, kind, **d: kept.append((kind, d)) or real(job, kind, **d)):
+            await self.stage([("run", "big")]).run("go")
+        self.assertLess(max(len(json.dumps(d)) for kind, d in kept if kind == "run"), 1000)
+        row, = self.db.runs(self.chal.id)
+        self.assertEqual(Path(row["evidence"]).read_bytes(), OUTPUTS["big"])
+
+    async def test_old_nonces_are_forgotten(self):
+        for _ in range(3):
+            await self.machine.health()
+        count = lambda: self.node._nonces.execute("SELECT COUNT(*) FROM nonce").fetchone()[0]
+        self.assertEqual(count(), 3)
+        with mock.patch.object(remote, "WINDOW", 0.02):
+            await asyncio.sleep(0.1)
+            await self.machine.health()
+        self.assertEqual(count(), 1)
+
     async def test_unsafe_names(self):
         for name in ("..", "a/b", "/etc/passwd", "", "a\nb", "a\\b", "x" * 300, None):
             with self.assertRaises(RemoteError):
                 remote._safe_name(name)
         with self.assertRaises(RemoteError):
             await self.machine._call(f"/file/{'a' * 32}/{'b' * 32}/{b'../../x'.hex()}", file=self.attachment)
-        self.assertEqual([p.name for p in (self.root / "worker").iterdir()], ["nonces"])
+        self.assertEqual([p.name for p in (self.root / "worker").iterdir()], ["nonces.sqlite"])
         link = self.attachment.with_name("link")
         link.symlink_to("/etc/hostname")
         self.chal.files = [link]

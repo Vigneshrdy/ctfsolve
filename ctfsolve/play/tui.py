@@ -538,6 +538,10 @@ class SettingsScreen(Screen[bool]):
 
 # dashboard ---------------------------------------------------------------------------------
 
+def dollars(limit: float) -> str:
+    return f"${limit:.2f}".removesuffix(".00")
+
+
 @dataclass
 class Row:
     cid: str
@@ -554,6 +558,11 @@ class Row:
     last_event_ts: float = 0.0     # updated strictly when this solver really emits activity
     trace: deque[float] = field(default_factory=lambda: deque(maxlen=TRACE_LEN))
     shown: list = field(default_factory=list)
+    sessions: set[int] = field(default_factory=set)     # stages with a running model session; two in a race
+
+    @property
+    def live(self) -> int:
+        return len(self.sessions) or int(self.status in (Status.SOLVING, Status.TRIAGE))
 
     def order(self) -> tuple:
         return RANK[self.status], self.category.lower(), self.points, self.name.lower(), self.cid
@@ -762,6 +771,8 @@ class Dashboard(Screen):
             r.name, r.category, r.points = clean(c.name, 120), clean(c.category, 30), c.points
             r.status, r.stage = Status(s["status"]), s["stage"]
             r.action = r.action or clean(s["reason"])
+            if r.status in (Status.SOLVED, Status.SKIPPED):
+                r.sessions.clear()              # in case the end of one was dropped from a full queue
             self.dirty.add(c.id)
 
         # Subtract usage events still waiting in queues[0] so draining them later cannot double-count.
@@ -824,17 +835,21 @@ class Dashboard(Screen):
                 r.stage = int(d["stage"])
             if d.get("model"):
                 r.model = clean(d["model"], 60)
+            if d.get("backend"):
+                r.sessions.add(r.stage)
             if d.get("turns") is not None:
                 r.turns = int(d["turns"])
             if text := d.get("action") or d.get("reason"):
                 r.action = clean(text)
-            if r.status in (Status.SOLVING, Status.TRIAGE):
+            if r.live:
                 self.exiting_lanes.pop(cid, None)
             elif self.animated and prev_status in (Status.SOLVING, Status.TRIAGE) and r.status is not Status.SOLVED:
                 self.exiting_lanes[cid] = (r.status, now, now + LANE_EXIT, r.points, r.model.removeprefix("claude-"))
             if d.get("reason") or r.status is Status.NEEDS_YOU and "status" in d:
                 symbol, label, colour = STATUS[r.status]
                 self.say(stamp, f"{symbol} {who}: {label}. {clean(d.get('reason', ''))}", colour)
+        elif ev.kind == "stage_end" and r:
+            r.sessions.discard(d.get("stage"))
         elif ev.kind == "usage":
             n, cost_delta = _usage_delta(ev)
             self.tokens += n
@@ -913,7 +928,7 @@ class Dashboard(Screen):
             del self.exiting_lanes[cid]
         active = [
             r for r in self.rows.values()
-            if r.status in (Status.SOLVING, Status.TRIAGE) or r.cid in self.exiting_lanes
+            if r.live or r.cid in self.exiting_lanes
         ]
         active.sort(key=lambda r: (
             0 if r.status is Status.SOLVING else 1 if r.status is Status.TRIAGE
@@ -962,7 +977,7 @@ class Dashboard(Screen):
 
         # Lanes section header
         _, _, fg, accent = theme_palette(self.app)
-        live_cnt = sum(1 for r in self.rows.values() if r.status in (Status.SOLVING, Status.TRIAGE))
+        live_cnt = sum(r.live for r in self.rows.values())
         head = Text(no_wrap=True, overflow="ellipsis")
         if n == 0:
             q_cnt = sum(1 for r in self.rows.values() if r.status in (Status.QUEUED, Status.WAITING, Status.NEW))
@@ -1065,6 +1080,8 @@ class Dashboard(Screen):
             right2 = f"{r.turns or 0}t · {human(r.tokens)}"
             l2 = Text(no_wrap=True, overflow="ellipsis")
             stage_str = f"S{r.stage} {model}" if model and r.stage else ("triage" if is_triage else f"S{r.stage}")
+            if len(r.sessions) > 1 and not exit_info:
+                stage_str = "racing " + "+".join(f"S{n}" for n in sorted(r.sessions))
             max_st = max(4, cw - len(pips) - len(right2) - 3)
             if len(stage_str) > max_st:
                 stage_str = stage_str[:max_st - 1] + "…"
@@ -1424,7 +1441,7 @@ class Dashboard(Screen):
                 line.append("  ")
                 close_ratio, close_col = (u_usd, c_usd) if usd_closer else (u_tok, c_tok)
                 line.append(tui_art.smooth_bar(close_ratio, 8, close_col, track, shimmer))
-                line.append(f" {u_usd:.0%}/${usd_lim:.0f}{'*' if usd_closer else ''}",
+                line.append(f" {u_usd:.0%}/{dollars(usd_lim)}{'*' if usd_closer else ''}",
                             style=f"bold {c_usd}" if usd_closer else DIM)
                 line.append(f" {u_tok:.0%}/{human(tok_lim)}{'*' if not usd_closer else ''}",
                             style=f"bold {c_tok}" if not usd_closer else DIM)
@@ -1448,7 +1465,7 @@ class Dashboard(Screen):
             line.append("  " if narrow else "")
             line.append(tui_art.smooth_bar(used, 10 if narrow else (30 if width >= 130 else 20), col, track, shimmer))
             if narrow:
-                line.append(f" {used:.0%}/${usd_lim:.0f}", style=col if used >= 0.8 else DIM)
+                line.append(f" {used:.0%}/{dollars(usd_lim)}", style=col if used >= 0.8 else DIM)
             else:
                 line.append(f"  {used:.0%} of ${usd_lim:.2f}", style=f"bold {col}" if used >= 0.8 else fg)
                 if used >= 0.8:
@@ -1469,7 +1486,7 @@ class Dashboard(Screen):
 
     def draw_head(self, now: float) -> None:
         solved = sum(r.status is Status.SOLVED for r in self.rows.values())
-        active = sum(r.status in (Status.SOLVING, Status.TRIAGE) for r in self.rows.values())
+        active = sum(r.live for r in self.rows.values())
         needs = sum(r.status is Status.NEEDS_YOU for r in self.rows.values())
         total = len(self.rows)
         secs = max(0, int(now - self.ctl.started))

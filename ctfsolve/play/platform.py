@@ -226,8 +226,10 @@ class CTFPlatform:
         if not self._is_ctfd:
             return None, None
         now = await self._get(Endpoints.Challenges.detail(str(chal_id)))
-        used, limit = (n if type(n) is int and n >= 0 else None for n in (now.get("attempts"), now.get("max_attempts")))
-        return used, limit
+        used, limit = now.get("attempts"), now.get("max_attempts", "missing") or 0      # null: no limit
+        if type(limit) is not int or limit < 0:
+            raise PlatformError("the platform did not say how many attempts are allowed")
+        return used if type(used) is int and used >= 0 else None, limit
 
     async def identity(self) -> str:
         self._connected()

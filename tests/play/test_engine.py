@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ctfsolve.play import app, box
+from ctfsolve.play import app, backends, box
 from ctfsolve.play import engine as engine_mod
 from ctfsolve.play import prompts, worker
 from ctfsolve.play.backends import CodexSession, Done, Failed, RateLimited, Turn, Usage
@@ -602,12 +604,15 @@ class ResumeTest(Base):
 
     async def test_a_linked_handout_that_was_not_attached_costs_no_tokens(self):
         texts = {"1": "Get the [handout](/hvm/handout/x)", "2": '<a href="/files/a1/chal.zip">here</a>',
-                 "3": "Read the [rules](/rules)"}
-        e = self.engine(FakePlatform([chal(k, description=v) for k, v in texts.items()], {"3": FLAG}), {HAIKU: WIN})
+                 "3": "Read the [rules](/rules)", "4": "Optional: [the rules](/files/rules.pdf)",
+                 "5": "Decode ![this](/files/logo.png)"}
+        fine = "345"
+        e = self.engine(FakePlatform([chal(k, description=v) for k, v in texts.items()], dict.fromkeys(fine, FLAG)),
+                        {HAIKU: WIN})
         await self.finish(e)
-        self.assertEqual([self.status(e, k) for k in texts], ["needs_you", "needs_you", "solved"])
+        self.assertEqual([self.status(e, k) for k in texts], ["needs_you"] * 2 + ["solved"] * 3)
         self.assertIn("/files/a1/chal.zip", e.db.state("2")["reason"])
-        self.assertEqual({u["chal_id"] for u in e.db.usage()}, {"3"})
+        self.assertEqual({u["chal_id"] for u in e.db.usage()}, set(fine))
 
     async def test_missing_material_stops_the_ladder_at_the_second_opinion(self):
         gone = [("say", "MISSING: the capture file")]
@@ -619,6 +624,112 @@ class ResumeTest(Base):
         await e.retry("1")                              # the operator disagrees
         await self.finish(e)
         self.assertEqual(self.status(e, "1"), "solved")
+
+    async def test_missing_material_needs_two_models_that_miss_the_same(self):
+        cases = {"one had not said so": [("run", "x")], "another thing": [("say", "MISSING: the key file")]}
+        for n, (name, first) in enumerate(cases.items()):
+            with self.subTest(name):
+                self.root, self.sessions = self.root / str(n), []
+                scripts = {HAIKU: first, SONNET: [("say", "MISSING: the capture file")], OPUS: WIN}
+                e = self.engine(FakePlatform([chal("1")], {"1": FLAG}), scripts)
+                await self.finish(e)
+                self.assertEqual((self.status(e, "1"), self.models()), ("solved", [HAIKU, SONNET, OPUS]))
+
+    async def test_a_filter_change_does_not_reopen_a_withdrawn_challenge(self):
+        p = FakePlatform([], {"1": FLAG})
+        e = self.engine(p, {HAIKU: WIN})
+        e.db.put_chal(chal("1"))
+        e.db.set("1", status="skipped", reason="")      # by a filter, before it disappeared
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await self.until(lambda: e._listed is not None)
+        await e.set_config(e.cfg)
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.sessions, self.briefed, FakeBox.live), ([], [], 0))
+
+    async def test_a_waiting_hint_is_not_sent_after_the_budget_or_during_a_pause(self):
+        """The real callbacks, with a session that starts one process per message."""
+        for case in ("budget", "pause"):
+            with self.subTest(case):
+                self.root = self.root / case
+                spawned, hint = [], asyncio.Event()
+
+                async def spawn(cli, argv, env, stdin=False):
+                    spawned.append(argv)
+                    cli.proc = mock.Mock(wait=mock.AsyncMock(return_value=0))
+                    cli.proc.stdin.drain = mock.AsyncMock()
+
+                async def lines(cli):
+                    if len(spawned) == 1:
+                        await hint.wait()
+                        if case == "pause":
+                            await e.pause(True)
+                    yield {"type": "turn.completed", "usage": {"input_tokens": 20_000, "output_tokens": 100}}
+                cfg = self.config(global_usd=0.1 if case == "budget" else 0)
+                cfg.stages = [Stage("codex", "gpt-6.2-astra", "", 6, 5.0)]
+                e = self.engine(FakePlatform([chal("1")], {}), {}, cfg)
+                e.make_session = lambda stage, system, url: CodexSession(stage, system, url)
+                with mock.patch.object(backends.CLIProcess, "spawn", spawn), \
+                        mock.patch.object(backends.CLIProcess, "lines", lines):
+                    await e.start()
+                    self.addAsyncCleanup(e.stop)
+                    await self.until(lambda: spawned)
+                    self.assertEqual(await e.hint("1", "look closer"), "sent to the solver")
+                    hint.set()
+                    await self.until(lambda: e.db.usage("1"))
+                    await asyncio.sleep(0.2)
+                    self.assertEqual((len(spawned), e.db.get("reserved")), (1, {}))
+                    if case == "pause":
+                        await e.pause(False)
+                        await self.until(lambda: len(spawned) > 1)
+                    else:
+                        self.assertEqual((self.status(e, "1"), e.db.get("unreported_usd")), ("waiting", None))
+
+    async def test_a_pause_that_begins_while_the_process_starts_holds_the_request(self):
+        for backend, model in (("claude", HAIKU), ("codex", "gpt-6.2-astra")):
+            with self.subTest(backend):
+                self.root = self.root / backend
+                spawned, stdin = [], []
+
+                async def spawn(cli, argv, env, stdin_=False, **kw):
+                    spawned.append(argv)
+                    cli.proc = mock.Mock(wait=mock.AsyncMock(return_value=0))
+                    cli.proc.stdin.write = stdin.append
+                    cli.proc.stdin.drain = mock.AsyncMock()
+                    if len(spawned) == 1:
+                        await e.pause(True)
+
+                async def write_json(cli, data):
+                    stdin.append(data)
+
+                async def lines(cli):
+                    await asyncio.sleep(3600)
+                    yield {}
+                cfg = self.config()
+                cfg.stages = [Stage(backend, model, "", 6, 5.0)]
+                e = self.engine(FakePlatform([chal("1")], {}), {}, cfg)
+                e.make_session = lambda stage, system, url: backends.SESSIONS[backend](stage, system, url)
+                with mock.patch.multiple(backends.CLIProcess, spawn=spawn, lines=lines, write_json=write_json):
+                    await e.start()
+                    self.addAsyncCleanup(e.stop)
+                    await self.until(lambda: spawned)
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(stdin, [])
+                    await e.pause(False)
+                    await self.until(lambda: stdin)
+
+    async def test_a_hint_during_a_pause_is_delivered_afterwards(self):
+        e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [("run", "a"), ("run", "b")]})
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await self.until(lambda: self.sessions and self.sessions[0].messages)
+        await e.pause(True)
+        self.assertEqual(await e.hint("1", "look closer"), "sent to the solver")
+        await asyncio.sleep(0.05)
+        said = lambda: any("look closer" in m for s in self.sessions for m in s.messages)
+        self.assertFalse(said())
+        await e.pause(False)
+        await self.until(said)
 
     async def test_withdrawn_challenges_are_neither_resumed_nor_retried(self):
         p = FakePlatform([], {"1": FLAG})
@@ -1039,6 +1150,20 @@ class HostFilesTest(unittest.TestCase):
                     worker.stage_files(c, work)
                     self.assertEqual(names(), [".part-mine", ".part-real", "a.bin"])
                 self.assertEqual([(work / n).read_bytes() for n in names()], [b"the solver's", b"attached", b"whole"])
+
+    def test_staging_waits_for_a_copy_of_another_process(self):
+        """The run was resumed while a thread of the stopped process was still copying."""
+        src, work = self.dir / "a.bin", self.dir / "w"
+        src.write_bytes(b"x")
+        holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time\nf = open(sys.argv[1], 'w')\n"
+                                   "fcntl.flock(f, fcntl.LOCK_EX)\nprint('locked', flush=True)\ntime.sleep(0.5)",
+                                   f"{work}.lock"], stdout=subprocess.PIPE)
+        with holder:
+            holder.stdout.readline()
+            worker.stage_files(chal("1", files=[src]), work)
+            self.assertIsNotNone(holder.wait(5))
+            self.assertEqual((work / "a.bin").read_bytes(), b"x")
+        self.assertGreaterEqual((work / "a.bin").stat().st_ctime - Path(f"{work}.lock").stat().st_mtime, 0.3)
 
     def test_staging_keeps_the_disk_reserve(self):
         src = self.dir / "a.bin"
