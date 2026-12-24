@@ -2,7 +2,9 @@
 
 ## Fast solver (`ctfsolve play`), branch `fast-solver`, 2026-12-22
 
-### Old and new solver, fresh sample (`7036399`)
+### Old and new solver, fresh sample
+Measured on 2026-12-22, before the fixes in `a2f7020` and `b3a5f88` were complete; it was not repeated with them.
+
 Ten imported challenges that no `play` run had worked on, drawn at random with a fixed seed from the 19 that have an attached file. Same model ladder (Haiku 5.5, Sonnet 5.6, Opus 5.6), five in parallel, a fresh player account for each solver, the same text and files, and the same limits per challenge (30 turns, $1, 300,000 tokens). Tokens are input, cache writes, cache reads and output together. Both are priced from recorded tokens with one price list; dollars are list-price equivalents on a subscription, not charges. Per challenge: `benchmarks/compare-2026-12-22.json`, made by `benchmarks/compare.py`.
 
 | solver | solved within the limits | solved at all | tokens | cost | time | per solve within the limits, failures included |
@@ -27,6 +29,9 @@ Some Sonnet 5.6 and Opus 5.6 requests were answered by `claude-sonnet-5` or `cla
 - **verialabs/ctf-agent on the same ten:** not run, its cost was not approved. The target of at most 25% of its tokens per solve is unmeasured.
 - Platforms other than CTFd, team mode, a public event, and workers on two physical machines.
 - The full 43-challenge benchmark.
+
+### Reviews
+Every phase was reviewed by Codex; the findings are in `review/`. Rounds up to 2026-12-22 used `gpt-6.2-astra`. The last ones, from 2026-12-24, used `gpt-6-luna`, a smaller model, because the account no longer offered the other. The last review passed, but it covered only the last fix (`b3a5f88`); the earlier fixes were checked in the round before it. The global dollar budget is a threshold for starting requests, not a hard ceiling.
 
 ## Phase 10 consolidated status (supersedes the open items below)
 
