@@ -2,21 +2,26 @@
 
 ## Fast solver (`ctfsolve play`), branch `fast-solver`, 2026-12-22
 
-### Old and new solver on the same ten imported challenges
-Drawn at random with a fixed seed (`benchmarks/compare.py`), same model ladder (Haiku 5.5, Sonnet 5.6, Opus 5.6), five in parallel, a fresh player account for each run. Tokens are input, cache writes, cache reads and output together. Dollars are list-price equivalents on a subscription, not charges.
+### Old and new solver, fresh sample (`7036399`)
+Ten imported challenges that no `play` run had worked on, drawn at random with a fixed seed from the 19 that have an attached file. Same model ladder (Haiku 5.5, Sonnet 5.6, Opus 5.6), five in parallel, a fresh player account for each solver, the same text and files, and the same limits per challenge (30 turns, $1, 300,000 tokens). Tokens are input, cache writes, cache reads and output together. Both are priced from recorded tokens with one price list; dollars are list-price equivalents on a subscription, not charges. Per challenge: `benchmarks/compare-2026-12-22.json`, made by `benchmarks/compare.py`.
 
-| run | solved | tokens | cost | time | per solve, failures included |
-|---|---:|---:|---:|---:|---|
-| old solver | 4 | 1,907,111 | $0.267 | 868 s | 476,778 tokens, $0.067 |
-| new, first run (`d04bc34`) | 4 | 633,581 | $0.727 | 974 s | 158,395 tokens, $0.182 |
-| new, second run (`2ea804b`) | 4 | 376,437 | $0.275 | 686 s | 94,109 tokens, $0.069 |
+| solver | solved within the limits | solved at all | tokens | cost | time | per solve within the limits, failures included |
+|---|---:|---:|---:|---:|---:|---|
+| old | 4 | 4 | 1,375,168 | $0.197 | 283 s | 343,792 tokens, $0.049 |
+| new | 5 | 6 | 1,371,829 | $0.713 | 332 s | 274,366 tokens, $0.143 |
 
 How to read it:
-- All runs solved the same four challenges. The new solver needs about a fifth of the old one's tokens, at the same cost: it uses fewer tokens, but more of them from Sonnet.
-- The other six could probably not be solved here: three have no handout on the platform, one had its flag removed at import, and the remote services of two no longer answer. So this sample measures cost, and says little about how many challenges either solver can solve.
-- Between the two runs the solver was changed because of what the first one showed (a missing handout goes to the operator before any tokens are spent; a second model that agrees something is missing ends the ladder). The second run is therefore a check of those changes, not an independent measurement.
-- One run each. Differences between runs of the same solver were not measured.
-- Some Sonnet 5.6 sessions were answered by `claude-sonnet-5` instead. The cause was not established; these turns are charged at that model's price.
+- **The new solver is not generally cheaper.** It solved one more challenge within the limits, with as many tokens in total and 3.6 times the cost, because it moves on to Sonnet and Opus where the old one gives up with Haiku.
+- On the four challenges that both solved it used 47,238 tokens against 86,384 (55%), at about half the cost ($0.006 against $0.012).
+- One of its two extra solves (`the-night-desk`) needs a remote service, which the old solver cannot reach by design. The other (`Magic Star`) took 37 turns and 491,968 tokens, so it is not counted within the limits. The old solver enforces the limits while it runs; for the new one they were applied afterwards.
+- Of the four that neither solved, three depend on remote services that did not answer. The fourth (`Salt Shed`) was cut short: the CLI answered with `claude-opus-4-8`, which had no price then, and the solver stops in that case. The price was added after the run, so the result might have been different.
+- One run each. The variation between runs of the same solver was not measured, and one solve more or less is within what chance can do. The time of the new solver includes downloading the attachments.
+
+### Earlier comparison, not like for like
+On another ten challenges both solvers solved the same four. The old one used 1,907,111 tokens and $0.267; the new one 633,581 and $0.727 in a first run (`d04bc34`), and 376,437 and $0.275 in a second (`2ea804b`) after changes made because of the first. An earlier version of this report concluded that the new solver needs a fifth of the tokens. That does not hold in general: the old solver was not shown the descriptions, the second run was tuned on the same sample, most of the gain came from handing challenges with missing files to the operator, and the fresh sample above does not confirm it.
+
+### Models that answered instead of the configured one
+Some Sonnet 5.6 and Opus 5.6 requests were answered by `claude-sonnet-5` or `claude-opus-4-8`. The cause was not established. These turns are charged at the price of the model that answered.
 
 ### Not measured or not done
 - **verialabs/ctf-agent on the same ten:** not run, its cost was not approved. The target of at most 25% of its tokens per solve is unmeasured.
