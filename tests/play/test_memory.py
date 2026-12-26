@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import io
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -151,6 +152,19 @@ class LearnTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("s3cret", text)
         self.assertNotIn("try20.py", text)
         self.assertLess(len(text), 10_000)
+
+    async def test_the_working_script_is_kept_and_handed_over(self):
+        await self.learn(self.event())
+        found = self.m.recall("other|1", chal("1"), "")
+        self.assertIn("python3 solve.py # not <flag>", memory.present(found))
+        old = self.dir / "old.sqlite"
+        con = sqlite3.connect(old)
+        con.execute(memory.SCHEMA.replace(", script TEXT NOT NULL DEFAULT ''", ""))
+        con.close()
+        m = Memory(old)                         # a file from before scripts were kept
+        self.addCleanup(m.close)
+        m.put("a", chal("1"), "", True, HAIKU, 1, LESSON, "x.py")
+        self.assertEqual(m.rows()[0]["script"], "x.py")
 
     async def test_a_flag_that_is_an_ordinary_word(self):
         self.reply = LESSON + "\nThe photo shows Paris."

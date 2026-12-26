@@ -51,7 +51,8 @@ start, then every 5 s for a minute. Most platforms do not hand them out earlier.
 enter the times (`14:00, 18:30, 2026-12-27 10:00`): the list is then read right at each time and every 5 s for up to 2 minutes. New challenges are downloaded and solved, new hints and files reopen parked
 ones, and removed ones are stopped.
 
-**Memory.** After each solved or given-up challenge the first model writes a short lesson: signs, method, traps, first step. A new
+**Memory.** After each solved or given-up challenge the first model writes a short lesson: signs, method, traps, first step; the
+command that printed the flag is kept with it. A new
 challenge that looks similar gets up to two of them in its first message. Lessons are kept for all events in
 `~/.local/share/ctfsolve/memory.sqlite`, never contain a flag, and are dropped after four uses without a solve.
 `ctfsolve lessons` lists them, `ctfsolve lessons --forget N` deletes one, `ctfsolve learn <event folder>` learns from past

@@ -41,7 +41,7 @@ Rules that hold everywhere:
   asks for the handoff note once the budget is used up. The global budget is a threshold for starting
   requests, not a hard ceiling: what each running session has already asked for, and its note, still gets spent.
 - **Memory.** A finished challenge is condensed by the first stage's model into SIGNS, METHOD, TRAPS, FIRST. Its flags are removed
-  before and after that call. Lookup is TF-IDF similarity without a model; at most two lessons enter the first message, as
+  before and after that call. The command that printed the flag is kept word for word beside it, without flags. Lookup is TF-IDF similarity without a model; at most two lessons enter the first message, as
   advice. A lesson shown four times without a solve is retired. Comparisons of solvers run with `--no-memory`.
 - **Disk.** Below 5 GB free, attachments are not saved and commands that keep writing are killed. The dashboard says so.
 - **Workers** run a stage with their own login and Docker, decide again which services are allowed, and send every command back. The orchestrator submits flags and only the platform confirms a solve, but it judges the output that a worker reports: whoever holds the worker key is trusted that far, and a dishonest worker could spend attempts, never the last one.
