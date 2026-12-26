@@ -734,9 +734,9 @@ class ChatScreen(Screen):
     HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
     BINDINGS = [Binding("escape", "back", "Stop or back"), Binding("ctrl+b", "app.pop_screen", "Back, keep working", priority=True)]
 
-    def __init__(self, cid: str | None, name: str) -> None:
+    def __init__(self, cid: str | None, name: str, first: str = "") -> None:
         super().__init__()
-        self.cid, self.about, self.drawn = cid, name, None
+        self.cid, self.about, self.drawn, self.first = cid, name, None, first
 
     PROMPT = "Ask, or say what to do: hint, retry, skip, pause, settings, run a command... enter sends, /help"
 
@@ -757,7 +757,11 @@ class ChatScreen(Screen):
         yield Footer(show_command_palette=False, compact=True)
 
     def on_mount(self) -> None:
-        self.query_one("#say").focus()
+        say = self.query_one("#say", Input)
+        say.focus()
+        if self.first:                      # typed into the prompt of the dashboard
+            say.value = self.first
+            self.call_after_refresh(say.action_submit)
         self.restyle()
         self.set_interval(0.2, self.draw)
 
@@ -832,8 +836,10 @@ class Splitter(Static):
     """The border between two sections. Drag it to resize them, double-click it to undo that."""
     can_focus = False
 
-    def __init__(self, id: str, column: bool = False) -> None:
+    def __init__(self, id: str, column: bool = False, after: bool = True) -> None:
+        """In a layout of designs.py it belongs to the section in its id, which it comes after or before."""
         super().__init__("", id=id, classes="-column" if column else "")
+        self.column, self.after = column, after
         self.dragging = False
 
     def on_mouse_down(self) -> None:
@@ -858,6 +864,7 @@ class Splitter(Static):
 
 class Dashboard(Screen):
     HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
+    VERTICAL_BREAKPOINTS = [(0, "-short"), (42, "-tall")]
     BINDINGS = [
         Binding("p", "pause", "Pause"), Binding("s", "act('skip')", "Skip"), Binding("r", "act('retry')", "Retry"),
         Binding("x", "act('race')", "Race"), Binding("h", "ask('hint')", "Hint"), Binding("f", "ask('submit')", "Flag"),
@@ -865,7 +872,7 @@ class Dashboard(Screen):
         Binding("a", "chat", "Chat"), Binding("c", "settings", "Conf"), Binding("q", "app.quit", "Quit"),
         Binding("d", "app.design", "Design"),
         Binding("n", "check", show=False), Binding("t", "waves", show=False),       # on the buttons
-        Binding("escape", "detail(False)", show=False),
+        Binding("escape", "detail(False)", show=False), Binding("slash", "prompt", show=False),
         Binding("1", "view(1)", "View", key_display="1-4"),
         *(Binding(str(n), f"view({n})", show=False) for n in (2, 3, 4)),
     ]
@@ -899,6 +906,9 @@ class Dashboard(Screen):
         self.lane_cols = 0
         self.view = 1
         self.titled: dict[str, str] = {}
+        self.built: tuple[str, int] | None = None       # design and view whose own layout is on the screen
+        self.rebuilding = self.loaded = False
+        self.chosen: str | None = None                  # the selected challenge while there is no table
         self.sizes: dict[str, int] = {}         # "<view>:<splitter>" -> cells, only where the operator dragged
         self.phase = 0.0
         self.anim_frame = 0
@@ -914,37 +924,97 @@ class Dashboard(Screen):
         return self.app.animation_level != "none"
 
     def compose(self) -> ComposeResult:
-        yield Static(id="head")
-        yield Static(id="pipeline")
+        if not self.loaded:
+            saved, self.loaded = self.ctl.db.get("layout", {}), True
+            self.sizes = dict(saved.get("sizes", {}))
+            self.view = saved.get("view", 1) if saved.get("view") in self.VIEWS else 1
+        self.built = self.wanted()
+        if self.built:
+            yield from self.compose_layout(designs.LAYOUTS[self.built[0]][self.built[1]])
+        else:
+            yield from self.compose_stack()
+
+    SECTIONS = {"head": "#head", "pipeline": "#pipeline", "waves": "#waves", "countdown": "#countdown", "lanes": "#lanes",
+                "table": "#table", "rate": "#rate-box", "notes": "#notes-box", "log-head": "#log-head", "log": "#log",
+                "feed": "#feed-wrap", "quick": "#quick"}
+
+    def compose_layout(self, nodes: list) -> ComposeResult:
+        """The arrangement of a design. Sections it leaves out exist unseen, so nothing that draws has to care."""
+        yield from self.section_widgets("countdown")
+        yield from self.compose_nodes(nodes)
+        used = {name for name, _, _ in designs.parts(nodes)} | {"countdown"}
+        with Vertical(id="unused"):
+            for name in self.SECTIONS:
+                if name not in used:
+                    yield from self.section_widgets(name)
+        yield Static(id="celebrate")
+        yield Footer(show_command_palette=False, compact=True)
+
+    def compose_nodes(self, nodes: list, across: bool = False) -> ComposeResult:
+        for name, size, *inner in nodes:
+            if name == "|":
+                yield Splitter(f"split-{size}", across, inner[0])
+            elif name in ("row", "col"):
+                with (Horizontal if name == "row" else Vertical)(id=inner[0]):
+                    yield from self.compose_nodes(inner[1], name == "row")
+            else:
+                yield from self.section_widgets(name)
+
+    def section_widgets(self, name: str) -> ComposeResult:
+        if name in ("head", "pipeline", "countdown", "log-head"):
+            yield Static(id=name)
+        elif name == "waves":
+            yield from self.compose_waves()
+        elif name == "lanes":
+            yield from self.compose_lanes()
+        elif name == "table":
+            yield DataTable(id="table", cursor_type="row", cell_padding=0, zebra_stripes=False)
+        elif name == "rate":
+            with Vertical(id="rate-box"):
+                yield Static(id="rate-head")
+                yield Static(id="scope")
+        elif name == "notes":
+            with VerticalScroll(id="notes-box"):
+                yield Static(id="notes")
+        elif name == "log":
+            yield RichLog(id="log", max_lines=LOG_LINES * 4, min_width=10, wrap=True)
+        elif name == "feed":
+            with Vertical(id="feed-wrap"):
+                yield Static(id="feed-bar")
+                yield RichLog(id="feed", max_lines=FEED_LINES * 2, min_width=10, wrap=True)
+        elif name == "quick":
+            yield Input(placeholder="Ask Claude, or tell it what to do   (press / to type here, esc to leave)", id="quick")
+
+    def compose_waves(self) -> ComposeResult:
         with Horizontal(id="waves"):
             for label, name in (("Check for new challenges (n)", "check-now"), ("Wave times (t)", "wave-times")):
                 button = Button(label, id=name, compact=True)
                 button.can_focus = False            # the keys stay with the table
                 yield button
             yield Static(id="wave-text")
-        yield Static(id="countdown")
-        yield Static(id="celebrate")
+
+    def compose_lanes(self) -> ComposeResult:
         with Vertical(id="lanes", classes="-empty"):
             yield Static(id="lanes-head")
             with VerticalScroll(id="lanes-scroll"):
                 yield Container(id="lanes-grid", classes="-cols-3")
+
+    def compose_stack(self) -> ComposeResult:
+        """Everything below each other: classic, control, and every design in a small window."""
+        for name in ("head", "pipeline", "waves", "countdown"):
+            yield from self.section_widgets(name)
+        yield Static(id="celebrate")
+        yield from self.section_widgets("lanes")
         yield Splitter("split-lanes")
         with Horizontal(id="main"):
-            yield DataTable(id="table", cursor_type="row", cell_padding=0, zebra_stripes=False)
+            yield from self.section_widgets("table")
             yield Splitter("split-side", column=True)
             with Vertical(id="side"):
-                with Vertical(id="rate-box"):
-                    yield Static(id="rate-head")
-                    yield Static(id="scope")
-                with VerticalScroll(id="notes-box"):
-                    yield Static(id="notes")
-                yield Static(id="log-head")
-                yield RichLog(id="log", max_lines=LOG_LINES * 4, min_width=10, wrap=True)
+                for name in ("rate", "notes", "log-head", "log"):
+                    yield from self.section_widgets(name)
         yield Splitter("split-bottom")
         with Horizontal(id="bottom"):
-            with Vertical(id="feed-wrap"):
-                yield Static(id="feed-bar")
-                yield RichLog(id="feed", max_lines=FEED_LINES * 2, min_width=10, wrap=True)
+            yield from self.section_widgets("feed")
             with Vertical(id="rate-mini"):
                 yield Static(id="rate-mini-head")
                 yield Static(id="spark-mini")
@@ -953,12 +1023,9 @@ class Dashboard(Screen):
 
     def on_mount(self) -> None:
         self.query_one("#table").focus()
-        saved = self.ctl.db.get("layout", {})
-        self.sizes = dict(saved.get("sizes", {}))
-        self.show_view(saved.get("view", 1))
+        self.show_view(self.view)
         if self.animated:
-            for sel in ("#head", "#main"):
-                w = self.query_one(sel)
+            for w in self.query("#head, #main, #middle"):
                 w.styles.opacity = 0.55
                 w.styles.animate("opacity", value=1.0, duration=0.22, easing="out_cubic")
         self.call_after_refresh(self.tick)
@@ -971,12 +1038,10 @@ class Dashboard(Screen):
         self.painted.clear()
         self.lane_painted.clear()
         if not self.has_class("-narrow"):
-            for sel in ("#table", "#side"):
-                w = self.query_one(sel)
+            for w in self.query("#table, #side"):
                 w.styles.offset = (0, 0)
                 w.styles.opacity = 1.0
-        self.call_after_refresh(self.place)
-        self.call_after_refresh(self.tick)
+        self.call_after_refresh(self.settle)
 
     # design -----------------------------------------------------------------------------
     # what designs.py needs from here
@@ -1010,8 +1075,44 @@ class Dashboard(Screen):
             cache.clear()
         self.table_width = self.feed_width = self.log_width = 0
         self.log_cid = None
-        self.place()
-        self.call_after_refresh(self.tick)
+        self.settle()
+
+    def wanted(self) -> tuple[str, int] | None:
+        """The layout that belongs on the screen now; None is the stack."""
+        return (LOOK.name, self.view) if self.framed and LOOK.name in designs.LAYOUTS else None
+
+    def settle(self) -> None:
+        """Bring the sections where the design, the view and the window want them."""
+        if self.wanted() != self.built:
+            self.run_worker(self.rebuild())
+        else:
+            self.place()
+            self.call_after_refresh(self.tick)
+
+    async def rebuild(self) -> None:
+        """Compose another layout. What was shown lives in this object, not in the widgets, so nothing is lost."""
+        if self.rebuilding or self.wanted() == self.built:
+            return
+        self.chosen, typed = self.selected(), "".join(i.value for i in self.query("#quick").results(Input))
+        self.rebuilding = True
+        try:
+            while self.wanted() != self.built:          # it can change again meanwhile
+                self.lane_widgets.clear()
+                await self.recompose()
+        finally:
+            self.rebuilding = False
+        self.lane_cols = 0
+        for box in self.query("#quick").results(Input):
+            box.value = typed
+        self.restyle()
+        self.focus_table()
+
+    def focus_table(self) -> None:
+        if not self.rebuilding:                 # rebuild() does it at its end
+            self.query_one("#table").focus()
+
+    def width_of(self, selector: str) -> int:
+        return self.query_one(selector).outer_size.width or self.size.width
 
     def recolour(self, change: Callable[[Text], None]) -> None:
         for line in {id(t): t for lines in (self.feed, self.fresh_feed, self.fresh_log, *self.logs.values()) for t in lines}.values():
@@ -1023,15 +1124,14 @@ class Dashboard(Screen):
         self.view = n if n in self.VIEWS else 1
         for i in self.VIEWS:
             self.set_class(i == self.view, f"-view-{i}")
-        self.place()
-        self.call_after_refresh(self.tick)
+        self.settle()
 
     def action_view(self, n: int) -> None:
         if n == 2 and self.has_class("-narrow"):
             return self.tell("The solver view needs a window of 110 columns", "warning")
         self.show_view(n)
         if n != 2:
-            self.query_one("#table").focus()
+            self.focus_table()
         self.keep_layout()
 
     def keep_layout(self) -> None:
@@ -1039,9 +1139,17 @@ class Dashboard(Screen):
 
     def drag(self, splitter: str, x: int | None, y: int | None) -> None:
         """Move a border to this place on the screen, or back to where it belongs."""
-        key = f"{self.view}:{splitter}"
+        if self.rebuilding or not self.query(f"#{splitter}"):
+            return
+        key = self.size_key(splitter)
         if x is None:
             self.sizes.pop(key, None)
+        elif self.built:
+            bar = self.query_one(f"#{splitter}", Splitter)
+            name = splitter.removeprefix("split-")
+            box = self.query_one(self.SECTIONS.get(name, f"#{name}")).region
+            at, start, end = (x, box.x, box.right) if bar.column else (y, box.y, box.bottom)
+            self.sizes[key] = at - start if bar.after else end - at - 1
         elif splitter == "split-lanes":
             self.sizes[key] = y - self.query_one("#lanes").region.y
         elif splitter == "split-side":
@@ -1050,9 +1158,23 @@ class Dashboard(Screen):
             self.sizes[key] = self.query_one("#bottom").region.bottom - y - 1
         self.place()
 
+    def size_key(self, splitter: str) -> str:
+        return ":".join(map(str, (*(self.built or (self.view,)), splitter)))
+
     def place(self) -> None:
         """Apply the dragged sizes of this view, within what the window has room for."""
+        if self.rebuilding:
+            return
         width, height = self.app.size.width, self.app.size.height
+        if self.built:
+            for name, size, across in designs.parts(designs.LAYOUTS[self.built[0]][self.built[1]]):
+                key = self.size_key(f"split-{name}")
+                if key in self.sizes:
+                    least, most = (24, width - 40) if across else (3, height - 14)
+                    size = self.sizes[key] = max(least, min(self.sizes[key], max(least, most)))
+                styles = self.query_one(self.SECTIONS.get(name, f"#{name}")).styles
+                styles.width, styles.height = (size, "100%") if across else ("100%", size)
+            return
         most = {"split-lanes": height - 18, "split-side": width - 40, "split-bottom": height - 18}
         for splitter, (selector, rule, least) in {"split-lanes": ("#lanes", "height", 3), "split-side": ("#side", "width", 24),
                                                   "split-bottom": ("#bottom", "height", 3)}.items():
@@ -1073,6 +1195,10 @@ class Dashboard(Screen):
     # events -> state ------------------------------------------------------------------
 
     def tick(self) -> None:
+        if self.rebuilding or not self.is_mounted:
+            return
+        if self.wanted() != self.built:         # drawing for a layout that is not on the screen yet
+            return self.settle()
         now = time.time()
         for queue in self.app.queues:
             for _ in range(min(len(queue), BATCH)):
@@ -1100,7 +1226,7 @@ class Dashboard(Screen):
         self.draw_live_widgets(now)
 
     def anim_tick(self) -> None:
-        if not self.is_current or not self.animated:
+        if not self.is_current or not self.animated or self.rebuilding or self.wanted() != self.built:
             return
         self.phase += ANIM_TICK
         self.anim_frame += 1
@@ -1338,6 +1464,8 @@ class Dashboard(Screen):
         # Adapt columns & band height cleanly for 0, 1, 2-3, 4-6, 7-12, 13-16+ solvers
         n = len(wanted)
         cols = 1 if n <= 1 else 2 if n == 2 else 3 if n <= 6 else 4
+        if self.built:
+            cols = designs.lane_columns(LOOK, n, lanes.size.width or width)
         if cols != self.lane_cols:
             for c in (1, 2, 3, 4):
                 grid.set_class(c == cols, f"-cols-{c}")
@@ -1372,10 +1500,12 @@ class Dashboard(Screen):
         if self.ctl.load:
             head.append(f"   {self.ctl.load}", style=DIM)
         self.paint("#lanes-head", head)
+        if self.built and LOOK.frames:
+            self.entitle("#lanes", designs.title(LOOK, lanes.size.width + 2, [f"Solvers  {live_cnt} live"]))
 
     def draw_lanes(self, now: float) -> None:
         width = self.size.width or self.app.size.width or 80
-        if width < 110 or not self.lane_widgets:
+        if width < 110 or not self.lane_widgets or self.rebuilding:
             return
         sel = self.selected()
         bg, surface, fg, accent = theme_palette(self.app)
@@ -1394,7 +1524,7 @@ class Dashboard(Screen):
                 card.set_class(bool(exit_info) and exit_info[0] is Status.SOLVED, "-solved")
                 card.set_class(not exit_info and r.status is Status.TRIAGE, "-triage")
                 card.set_class(bool(exit_info) and exit_info[0] is not Status.SOLVED, "-leaving")
-                drawn = designs.card(self, r, exit_info, cw, now)
+                drawn = designs.card(self, r, exit_info, cw, card.content_size.height, now)
                 if self.lane_painted.get(cid) != drawn:
                     self.lane_painted[cid] = drawn
                     card.border_title = drawn[0]
@@ -1499,6 +1629,9 @@ class Dashboard(Screen):
                 card.update(out)
 
     def select_challenge(self, cid: str) -> None:
+        self.chosen = cid
+        if self.rebuilding:
+            return
         table = self.query_one("#table", DataTable)
         if not table.row_count:
             return
@@ -1513,10 +1646,19 @@ class Dashboard(Screen):
     # state -> widgets ---------------------------------------------------------------------
 
     def selected(self) -> str | None:
+        if self.rebuilding:
+            return self.chosen
         table = self.query_one("#table", DataTable)
-        return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value if table.row_count else None
+        return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value if table.row_count else self.chosen
+
+    @staticmethod
+    def columns(total: int) -> tuple[int, ...]:
+        """Which of COLUMNS have room: all, or in a slim list only status, name and tokens."""
+        return tuple(range(8)) if total >= 64 else (0, 2, 6)
 
     def widths(self, total: int, narrow: bool) -> list[int]:
+        if len(self.columns(total)) == 3:
+            return [12, 0, max(8, total - 18), 0, 0, 0, 6, 0]
         if narrow:
             # Exact sum at 80 cols (78 inner): 13+8+15+5+14+3+6+14 = 78, generous header gaps
             fixed = [13, 8, 5, 14, 3, 6]
@@ -1591,14 +1733,16 @@ class Dashboard(Screen):
             self.table_width, self.table_narrow = width, narrow
             table.clear(columns=True)
             labels = self.NARROW_LABELS if narrow else self.COLUMNS
-            for key, label, w in zip(self.COLUMNS, labels, self.widths(width, narrow)):
-                table.add_column(label, width=w, key=key)
+            for i, (key, label, w) in enumerate(zip(self.COLUMNS, labels, self.widths(width, narrow))):
+                if i in self.columns(width):
+                    table.add_column(label, width=w, key=key)
             for r in self.rows.values():
                 r.shown = []
             self.spinner_shown.clear()
             self.dirty = set(self.rows)
         widths = self.widths(width, narrow)
-        last_col = len(self.COLUMNS) - 1
+        shown = self.columns(width)
+        last_col = shown[-1]
         for cid in self.dirty:
             r = self.rows[cid]
             cells = [*self.cells(r, now, not narrow), r.order()]
@@ -1615,17 +1759,17 @@ class Dashboard(Screen):
             made[0].order = r.order()
             moved = moved or not r.shown or r.shown[-1] != cells[-1]
             if not r.shown:
-                table.add_row(*made, key=cid)
+                table.add_row(*(made[i] for i in shown), key=cid)
             else:
-                for i, title in enumerate(self.COLUMNS):
+                for i in shown:
                     if i == 0 or cells[i] != r.shown[i]:
-                        table.update_cell(cid, title, made[i])
+                        table.update_cell(cid, self.COLUMNS[i], made[i])
             r.shown = cells
             self.spinner_shown[cid] = cells[0]
         self.dirty.clear()
         if moved:
             table.sort("Status", key=lambda cell: cell.order)
-            table.move_cursor(row=table.get_row_index(keep) if keep else 0)
+            table.move_cursor(row=table.get_row_index(keep) if keep in self.rows else 0)
 
     def draw_active_status(self, now: float) -> None:
         """Animate only the Status cell of active rows — never sorts or moves the cursor."""
@@ -1649,11 +1793,14 @@ class Dashboard(Screen):
             self.spinner_shown[cid] = pair
 
     def draw_side(self) -> None:
+        if self.rebuilding:
+            return
         box = self.query_one("#log", RichLog)
         cid, width = self.selected(), box.content_size.width
+        side = "#side" if not self.built else "#log-box" if self.query("#log-box") else "#notes-box"
         if self.framed and LOOK.frames and (r := self.rows.get(cid)):
-            self.entitle("#side", designs.title(LOOK, self.query_one("#side").size.width + 2, [f"Selected: {r.name}"],
-                                                [f"{r.category}, {r.points} pts"]))
+            self.entitle(side, designs.title(LOOK, self.query_one(side).size.width + 2, [f"Selected: {r.name}"],
+                                             [f"{r.category}, {r.points} pts"]))
         if not width:
             self.log_cid = None
             return
@@ -1885,6 +2032,7 @@ class Dashboard(Screen):
         shown = bool(self.framed and self.ctl.opens_at)
         if box.display != shown:
             box.display = shown
+        self.set_class(shown, "-counting")
         if shown:
             self.section("#countdown", designs.countdown(self, now, (self.size.width or self.app.size.width) - 4))
 
@@ -1895,6 +2043,7 @@ class Dashboard(Screen):
             self.section("#head", (title, line if LOOK.frames else Text.assemble(title, "\n", line)))
             if LOOK.frames:
                 self.entitle("#table", designs.title(LOOK, 60, ["Challenges"]))
+                self.entitle("#rate-box", designs.title(LOOK, 60, ["Tokens per minute"]))
                 self.entitle("#feed-wrap", designs.title(LOOK, 60, [f"Activity feed  {len(self.feed)}"]))
             return self.draw_waves(now)
         solved = sum(r.status is Status.SOLVED for r in self.rows.values())
@@ -2017,6 +2166,8 @@ class Dashboard(Screen):
                 out.append(f"  +{len(waves) - 1} more", style=DIM)
         elif not self.ctl.opens_at:
             out.append(f"also checked every {self.ctl.cfg.limits.poll_seconds:g} s", style=DIM)
+        if self.built and self.ctl.load:
+            out.append(f"   {self.ctl.load}", style=DIM)
         self.paint("#wave-text", out)
 
     @on(Button.Pressed, "#check-now")
@@ -2173,9 +2324,11 @@ class Dashboard(Screen):
             if cid := self.current():
                 self.open_log(cid)
             return
+        if self.built:
+            self.focus_table()                      # from the prompt back to the keys
         show = not self.has_class("-detail") if on_ is None else on_
         self.set_class(show, "-detail")
-        if self.has_class("-narrow"):
+        if self.has_class("-narrow") and not self.rebuilding:
             target = self.query_one("#side" if show else "#table")
             if self.animated:
                 target.styles.opacity = 0.45
@@ -2198,9 +2351,23 @@ class Dashboard(Screen):
     def action_settings(self) -> None:
         self.app.push_screen(SettingsScreen())
 
-    def action_chat(self) -> None:
-        cid = self.current()
-        self.app.push_screen(ChatScreen(cid, self.rows[cid].name if cid else ""))
+    def action_chat(self, first: str = "") -> None:
+        cid = self.selected()
+        self.app.push_screen(ChatScreen(cid, self.rows[cid].name if cid in self.rows else "", first))
+
+    def action_prompt(self) -> None:
+        """The prompt of a design that has one on the dashboard, or else the chat."""
+        for box in self.query("#quick"):
+            if box.region:
+                return box.focus()
+        self.action_chat()
+
+    @on(Input.Submitted, "#quick")
+    def prompted(self, event: Input.Submitted) -> None:
+        if text := event.value.strip():
+            event.input.clear()
+            self.focus_table()
+            self.action_chat(text)
 
 
 # app --------------------------------------------------------------------------------------------
@@ -2388,6 +2555,8 @@ class PlayApp(App):
     #say-row { height: auto; }
     #say { margin: 0 1; width: 1fr; }
     #countdown { display: none; height: 8; padding: 0 1; }
+    #unused { display: none; }
+    #quick { height: 3; }
     #only-log { height: 1fr; background: $surface; padding: 0 1; }
     #log { height: 1fr; background: $surface; padding: 0 1; }
 

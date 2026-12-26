@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import os
+import random
 import sys
 import tempfile
 import time
@@ -528,7 +529,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
 
     async def every_screen(self, design):
         """Names, states and numbers are visible in each design, size and view, and no frame is broken."""
-        for size in ((80, 24), (110, 30), (160, 50), (230, 60)):
+        for size in ((80, 24), (110, 30), (133, 33), (230, 60)):
             with self.subTest(design=design, size=size):
                 items = chals(len(Status))
                 items[0].name = EVIL
@@ -553,9 +554,8 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                         await pilot.pause()
                     fake.opens_at = time.time() + 3723
                     fake.load, fake.waves = "auto: up to 6 at once", [time.time() + 60]
-                    await pilot.pause(0.3)
                     if design != "classic" and size[0] >= 110:
-                        self.assertIn("██", self.screen_text(app))
+                        await self.until(pilot, lambda: "██" in self.screen_text(app))
                     fake.opens_at = 0
                     for key, screen in (("a", tui.ChatScreen), ("l", tui.LogScreen), ("c", tui.SettingsScreen), ("h", tui.Ask)):
                         if key == "l":
@@ -632,6 +632,119 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("1")
             await pilot.pause(0.3)
             self.assertIn("Challenge 5", self.screen_text(app))
+
+    async def test_layouts_are_different_and_nothing_collapses(self):
+        """In a 133x33 window: each design puts the sections elsewhere, and all of them have room."""
+        items, places = chals(12), {}
+        app = self.app(items=items, design="control")
+        async with app.run_test(size=(133, 33)) as pilot:
+            await self.ready(pilot)
+            await self.feed_all(app, items)
+            for design in designs.DESIGNS:
+                app.set_design(design)
+                for view in (2, 3, 4, 1):
+                    await pilot.press(str(view))
+                    dash = app.screen
+                    await self.until(pilot, lambda: not dash.rebuilding and dash.wanted() == dash.built)
+                    await pilot.pause(0.15)
+                    seen = {n: w.region for n, s in dash.SECTIONS.items() for w in dash.query(s) if w.region and w.is_on_screen}
+                    for name, r in seen.items():
+                        self.assertGreater(r.width, 20, (design, view, name))
+                        self.assertLessEqual(r.right, 133, (design, view, name))
+                        self.assertLessEqual(r.bottom, 33, (design, view, name))
+                        for other, o in seen.items():
+                            self.assertTrue(other == name or not r.overlaps(o), (design, view, name, other))
+                    main = {2: "lanes", 3: "table", 4: "log"}.get(view)
+                    if main:
+                        self.assertGreaterEqual(seen[main].height, 9, (design, view))
+                    self.assertEqual(len(dash.query(DataTable)), 1)
+                places[design] = seen
+                self.fakes[-1].opens_at = time.time() + 3723
+                await pilot.pause(0.5)
+                for name in ("table", *(["lanes"] if design in ("btop", "phosphor") else [])):
+                    self.assertGreaterEqual(dash.query_one(dash.SECTIONS[name]).region.height, 5, (design, name, "countdown"))
+                self.fakes[-1].opens_at = 0
+                await pilot.pause(0.5)
+        for name in ("focus", "btop", "phosphor"):
+            for other in designs.DESIGNS:
+                if other != name:
+                    a, b = places[name], places[other]
+                    moved = [s for s in {*a, *b} if s not in a or s not in b or abs(a[s].x - b[s].x) + abs(a[s].y - b[s].y) > 5]
+                    self.assertGreaterEqual(len(moved), 4, (name, other, moved))
+
+    async def test_nothing_breaks_while_a_layout_is_built(self):
+        """Keys, clicks, drags and new sizes without waiting for the layout before."""
+        items = chals(12)
+        app = self.app(items=items, design="btop")
+        async with app.run_test(size=(133, 33)) as pilot:
+            await self.ready(pilot)
+            await self.feed_all(app, items)
+            dash, rng = app.screen, random.Random(7)
+            for i in range(150):
+                what = rng.randrange(8)
+                if what < 3:
+                    app.action_design()
+                elif what < 5:
+                    dash.action_view(rng.randint(1, 4))
+                elif what == 5:
+                    dash.select_challenge(items[rng.randrange(12)].id)
+                    dash.action_detail(False)
+                elif what == 6:
+                    dash.drag(rng.choice(["split-left", "split-side", "split-feed", "split-top"]), rng.randint(0, 132), rng.randint(0, 32))
+                else:
+                    await pilot.resize_terminal(*rng.choice([(133, 33), (80, 24), (200, 50)]))
+                dash.place()
+                dash.tick()
+                await asyncio.sleep(rng.choice([0, 0, 0.005, 0.03]))
+            dash.select_challenge(items[4].id)
+            await pilot.resize_terminal(133, 33)
+            await self.until(pilot, lambda: not dash.rebuilding and dash.wanted() == dash.built)
+            await pilot.pause(0.3)
+            self.assertEqual((dash.selected(), dash.query_one("#table", DataTable).row_count), (items[4].id, 12))
+
+    async def test_borders_of_a_layout_can_be_dragged(self):
+        app = self.app(items=chals(12), design="btop")
+        async with app.run_test(size=(133, 33)) as pilot:
+            await self.ready(pilot)
+            await pilot.pause(0.2)
+            dash = app.screen
+            for split, target, by in (("split-left", "#left", (8, 0)), ("split-log-box", "#log-box", (0, -3)), ("split-top", "#top", (0, 2))):
+                bar, before = dash.query_one(f"#{split}").region, dash.query_one(target).region
+                await pilot.mouse_down(offset=(bar.x, bar.y))
+                await pilot.hover(offset=(bar.x + by[0], bar.y + by[1]))
+                await pilot.mouse_up(offset=(bar.x + by[0], bar.y + by[1]))
+                await pilot.pause(0.1)
+                after = dash.query_one(target).region
+                self.assertEqual((after.width - before.width, after.height - before.height), (by[0], abs(by[1])), split)
+            left = dash.query_one("#left").region.width
+            await pilot.press("d", "d", "d", "d", "d")
+            await pilot.pause(0.4)
+            self.assertEqual((app.design.name, dash.query_one("#left").region.width), ("btop", left))
+            dash.drag("split-left", 500, 0)                 # further than there is room
+            await pilot.pause(0.1)
+            self.assertGreater(dash.query_one("#right").region.width, 20)
+            self.assertEqual(self.fakes[-1].db.get("layout")["view"], 1)
+
+    async def test_the_prompt_on_the_dashboard(self):
+        app = self.app(design="focus")
+        app.chat = Chat(lambda *a: FakeSession(*a, [("say", "Because of p and q")]))
+        async with app.run_test(size=(133, 33)) as pilot:
+            await self.ready(pilot)
+            await pilot.pause(0.2)
+            await pilot.press("slash", *"skip q")
+            self.assertEqual(app.screen.query_one("#quick", Input).value, "skip q")
+            self.assertEqual(self.fakes[-1].calls, [], "letters are not keys while typing")
+            await pilot.press("escape", "p")
+            await self.until(pilot, lambda: ("pause", True) in self.fakes[-1].calls)
+            await pilot.press("slash", "enter")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.ChatScreen) and len(app.chat.history) == 2)
+            self.assertEqual(app.chat.history, [("you", "skip q"), ("claude", "Because of p and q")])
+            await pilot.press("escape")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
+            app.set_design("btop")                          # no prompt there: the same key opens the chat
+            await pilot.pause(0.3)
+            await pilot.press("slash")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.ChatScreen))
 
     async def test_design_on_the_login_keeps_the_input(self):
         app = self.app(prefill=None, design="classic")
@@ -910,7 +1023,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         items = chals(12)
         for c, name in zip(items, real):
             c.name = name
-        for size, design in ((s, d) for d in os.environ.get("TUI_DESIGNS", ",".join(designs.DESIGNS)).split(",") for s in (SMALL, LARGE)):
+        for size, design in ((s, d) for d in os.environ.get("TUI_DESIGNS", ",".join(designs.DESIGNS)).split(",") for s in (SMALL, (133, 33), LARGE)):
             tag = f"{design}-{size[0]}x{size[1]}"
             app = self.app(prefill=None, items=items, design=design)
             async with app.run_test(size=size) as pilot:
