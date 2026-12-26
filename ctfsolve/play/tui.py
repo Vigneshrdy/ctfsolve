@@ -36,7 +36,7 @@ from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
 from textual.widgets import Button, Checkbox, Collapsible, DataTable, Footer, Input, Label, Markdown, RichLog, Select, Static
 
-from . import config, tui_art
+from . import config, designs, tui_art
 from .bus import Event
 from .chat import Chat, snapshot
 from .config import ConfigError, Machine, PlayConfig, Stage
@@ -81,6 +81,7 @@ STATUS = {
     Status.SOLVED: ("✓", "solved", GOOD),
 }
 RANK = {s: i for i, s in enumerate(STATUS)}
+LOOK = designs.DESIGNS["classic"]       # the design in use; use_design() also sets the colours above
 
 CATEGORY = {
     "web": "#60a5fa", "crypto": "#fbbf24", "pwn": "#f87171", "rev": "#c084fc", "reverse": "#c084fc",
@@ -131,7 +132,25 @@ def age_label(secs: float) -> str:
 
 def category_colour(name: str) -> str:
     key = name.lower().strip()
-    return CATEGORY.get(key) or OTHER_CATEGORIES[zlib.crc32(key.encode("utf-8", "replace")) % len(OTHER_CATEGORIES)]
+    own = CATEGORY.get(key) or OTHER_CATEGORIES[zlib.crc32(key.encode("utf-8", "replace")) % len(OTHER_CATEGORIES)]
+    return own if LOOK.classic else tui_art.blend(LOOK.quiet, own, LOOK.category)
+
+
+def use_design(design: designs.Design, accent: str) -> Callable[[Text], None]:
+    """Set the colours of a design. Returns what changes them in lines that were already written."""
+    colours = design.status_colours()
+    changes = {globals()[k]: v for k, v in design.palette.items()}
+    changes = {STATUS[s][2]: c for s, c in colours.items()} | changes
+    globals().update(design.palette, LOOK=design)
+    for s, c in colours.items():
+        STATUS[s] = (*STATUS[s][:2], c)
+
+    def recolour(line: Text) -> None:
+        line.spans[:] = [s._replace(style=HEX_RE.sub(lambda m: changes.get(m[0], m[0]), s.style)) if isinstance(s.style, str) else s
+                         for s in line.spans]
+    if accent:
+        changes.setdefault(accent, design.theme.accent)
+    return recolour
 
 
 def number(text: str, name: str, kind: type = int):
@@ -249,13 +268,14 @@ class ConnectScreen(Screen):
                 yield Button("Continue" if i.saved else "Connect", variant="primary", id="go", compact=True)
                 yield Button("Settings", id="settings", compact=True)
                 yield Static(self.error, id="error", markup=False)
-            yield Static("ctrl+q quit", id="connect-hint", classes="note", markup=False)
+            yield Static("f2 change the design  ·  ctrl+q quit", id="connect-hint", classes="note", markup=False)
         yield Static(id="connect-horizon", markup=False)
 
     def on_mount(self) -> None:
         self.query_one("#token" if self.info.url else "#url").focus()
         self.info = ConnectInfo()      # the inputs hold the values now
         self.draw_hero()
+        self.restyle()
         if self.app.animation_level != "none":
             self.set_interval(ANIM_TICK, self.anim_tick)
             shell = self.query_one("#connect-shell")
@@ -272,12 +292,19 @@ class ConnectScreen(Screen):
         self.phase += ANIM_TICK
         self.draw_hero()
 
+    def restyle(self) -> None:
+        self.query_one("#connect").border_title = designs.title(LOOK, 72, ["Connect to CTF event"])
+        self.draw_hero()
+
     def draw_hero(self) -> None:
         hero = self.query_one("#hero", Static)
         width = hero.content_size.width or (self.app.size.width or 80)
         compact = (self.app.size.height or 24) < 32 or (self.app.size.width or 80) < 110
         bg, _, fg, accent = theme_palette(self.app)
         animated = self.app.animation_level != "none"
+        if not compact and not LOOK.classic:
+            hero.update(designs.hero(LOOK, width, self.connecting))
+            return self.query_one("#connect-horizon", Static).update("")
         hero.update(tui_art.render_connect_hero(width, self.phase, accent, fg, DIM, bg, self.connecting, animated, compact))
         if not compact:
             hz = self.query_one("#connect-horizon", Static)
@@ -479,6 +506,9 @@ class SettingsScreen(Screen[bool]):
                 yield Button("+ Add machine", id="add-machine", compact=True)
             with Vertical(classes="section") as box:
                 box.border_title = "Look"
+                yield row("Design", Select([(f"{d.name}: {d.about}", d.name) for d in designs.DESIGNS.values()],
+                                           value=self.app.design.name, allow_blank=False, id="design", compact=True))
+                yield Static("Theme and accent belong to the classic design.", classes="note", markup=False)
                 yield row("Theme", Select([(t, t) for t in themes], value=theme, allow_blank=False, id="theme",
                                           compact=True))
                 yield row("Accent", Input(cfg.look.accent, id="accent", compact=True),
@@ -490,6 +520,9 @@ class SettingsScreen(Screen[bool]):
             yield Button("Cancel", id="cancel", compact=True)
             yield Static("", id="error", markup=False)
         yield Footer(show_command_palette=False)
+
+    def restyle(self) -> None:
+        self.query_one("#design", Select).value = self.app.design.name
 
     def on_mount(self) -> None:
         self.renumber()
@@ -548,6 +581,7 @@ class SettingsScreen(Screen[bool]):
         cfg.options.writeup = self.query_one("#writeup", Checkbox).value
         cfg.options.writeup_skip = names(self.query_one("#writeup_skip", Input).value)
         cfg.options.race = self.query_one("#race", Checkbox).value
+        cfg.look.design = self.query_one("#design", Select).value
         cfg.look.theme = self.query_one("#theme", Select).value
         cfg.look.accent = self.query_one("#accent", Input).value.strip()
         if not HEX_RE.fullmatch(cfg.look.accent):
@@ -657,6 +691,11 @@ class LogScreen(Screen):
             self.query_one("#only-log", RichLog).write(Text("No model has worked on this challenge yet.", style=DIM))
         self.set_interval(0.5, self.poll)
 
+    def restyle(self) -> None:
+        self.read, self.last = {}, None
+        self.query_one("#only-log", RichLog).clear()
+        self.poll()
+
     async def action_writeup(self) -> None:
         log_, page = self.query_one("#only-log"), self.query_one("#only-writeup")
         if not page.display:
@@ -691,27 +730,60 @@ class LogScreen(Screen):
 
 
 class ChatScreen(Screen):
-    """Talk to Claude about the run or anything else. The conversation stays while the dashboard is open."""
-    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+    """Talk to Claude about the run or anything else, and let it act on the run. It goes on while this screen is closed."""
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
+    BINDINGS = [Binding("escape", "back", "Stop or back"), Binding("ctrl+b", "app.pop_screen", "Back, keep working", priority=True)]
 
     def __init__(self, cid: str | None, name: str) -> None:
         super().__init__()
         self.cid, self.about, self.drawn = cid, name, None
 
+    PROMPT = "Ask, or say what to do: hint, retry, skip, pause, settings, run a command... enter sends, /help"
+
     def compose(self) -> ComposeResult:
         yield Static(id="only-head", markup=False)
-        yield RichLog(id="only-log", min_width=10, wrap=True)
-        yield Input(placeholder="Ask about the run, the selected challenge or anything else; enter sends", id="say", compact=True)
+        with Horizontal(id="talk"):
+            yield RichLog(id="only-log", min_width=10, wrap=True)
+            with VerticalScroll(id="context"):
+                yield Static(id="context-text", markup=False)
+        with Horizontal(id="answer-row"):
+            for label, name, variant in (("Yes", "yes", "success"), ("No", "no", "error")):
+                button = Button(label, id=name, variant=variant, compact=True)
+                button.can_focus = False                # the keys stay with the input
+                yield button
+            yield Static("or type yes or no", classes="note")
+        with Horizontal(id="say-row"):
+            yield Input(placeholder=self.PROMPT, id="say", compact=True)
         yield Footer(show_command_palette=False, compact=True)
 
     def on_mount(self) -> None:
         self.query_one("#say").focus()
-        self.draw()
+        self.restyle()
         self.set_interval(0.2, self.draw)
+
+    def restyle(self) -> None:
+        self.drawn = None
+        self.query_one("#only-log").border_title = designs.title(LOOK, 60, ["Claude CTF assistant"])
+        self.query_one("#context").border_title = designs.title(LOOK, 40, ["Run"])
+        self.draw()
+
+    def action_back(self) -> None:
+        if self.app.chat.busy:
+            self.app.chat.stop()
+        else:
+            self.app.pop_screen()
 
     def draw(self) -> None:
         chat = self.app.chat
-        now = (len(chat.history), chat.busy, self.size.width)
+        dash = next((s for s in self.app.screen_stack if isinstance(s, Dashboard)), None)
+        if dash and self.query_one("#context").display:
+            text = designs.context(dash, chat)
+            if text != getattr(self, "beside", None):
+                self.beside = text
+                self.query_one("#context-text", Static).update(text)
+        question = chat.pending[0] if chat.pending else ""
+        self.query_one("#answer-row").display = bool(question)
+        now = (len(chat.history), chat.history[-1:], chat.busy, question, self.size.width)
         if now == self.drawn:
             return
         self.drawn = now
@@ -720,15 +792,37 @@ class ChatScreen(Screen):
         box = self.query_one("#only-log", RichLog)
         box.clear()
         for who, text in chat.history:
-            box.write(Text(f"{who}", style=f"bold {self.app.accent if who == 'you' else DIM}"))
+            if who == "tool":
+                call, _, result = text.partition("\n")
+                box.write(Text.assemble(("● ", GOOD), (call, "bold"), (f"\n  └ {result or 'working...'}\n", DIM)))
+                continue
+            box.write(Text(who, style=f"bold {self.app.accent if who == 'you' else BAD if who == 'error' else GOOD}"))
             box.write(Text(text + "\n"))
-        if chat.busy:
-            box.write(Text("thinking...", style=DIM))
+        if question:
+            box.write(Text(f"? {question}", style=f"bold {WARN}"))
+        elif chat.busy:
+            box.write(Text("thinking... (esc stops it)", style=DIM))
+
+    @on(Button.Pressed, "#yes, #no")
+    def answered(self, event: Button.Pressed) -> None:
+        self.app.chat.answer(event.button.id == "yes")
 
     @on(Input.Submitted, "#say")
-    def say(self, event: Input.Submitted) -> None:
-        text = event.value.strip()
-        if text and not self.app.chat.busy:
+    async def say(self, event: Input.Submitted) -> None:
+        text, chat = event.value.strip(), self.app.chat
+        if chat.pending:
+            if text.lower() in ("y", "yes", "n", "no"):
+                event.input.clear()
+                chat.answer(text.lower() in ("y", "yes"))
+            else:
+                self.app.notify("Answer the question first: yes or no", severity="warning")
+        elif text and chat.busy:
+            self.app.notify("Still answering; esc stops it", severity="warning")
+        elif text.startswith("/"):
+            event.input.clear()
+            self.app.notify(await chat.command(text), markup=False)
+            self.drawn = None
+        elif text:
             event.input.clear()
             # on the app, so an answer still arrives after this screen is closed
             self.app.run_worker(self.app.chat.ask(text, snapshot(self.app.controller.db.con, self.cid)))
@@ -769,6 +863,7 @@ class Dashboard(Screen):
         Binding("x", "act('race')", "Race"), Binding("h", "ask('hint')", "Hint"), Binding("f", "ask('submit')", "Flag"),
         Binding("o", "open", "Open"), Binding("w", "window", "Win"), Binding("l", "detail", "Log"),
         Binding("a", "chat", "Chat"), Binding("c", "settings", "Conf"), Binding("q", "app.quit", "Quit"),
+        Binding("d", "app.design", "Design"),
         Binding("n", "check", show=False), Binding("t", "waves", show=False),       # on the buttons
         Binding("escape", "detail(False)", show=False),
         Binding("1", "view(1)", "View", key_display="1-4"),
@@ -803,6 +898,7 @@ class Dashboard(Screen):
         self.exiting_lanes: dict[str, tuple[Status, float, float, int, str]] = {}  # cid -> (status, start, until, pts, model)
         self.lane_cols = 0
         self.view = 1
+        self.titled: dict[str, str] = {}
         self.sizes: dict[str, int] = {}         # "<view>:<splitter>" -> cells, only where the operator dragged
         self.phase = 0.0
         self.anim_frame = 0
@@ -826,6 +922,7 @@ class Dashboard(Screen):
                 button.can_focus = False            # the keys stay with the table
                 yield button
             yield Static(id="wave-text")
+        yield Static(id="countdown")
         yield Static(id="celebrate")
         with Vertical(id="lanes", classes="-empty"):
             yield Static(id="lanes-head")
@@ -880,6 +977,45 @@ class Dashboard(Screen):
                 w.styles.opacity = 1.0
         self.call_after_refresh(self.place)
         self.call_after_refresh(self.tick)
+
+    # design -----------------------------------------------------------------------------
+    # what designs.py needs from here
+    clean, human, age_label = staticmethod(clean), staticmethod(human), staticmethod(age_label)
+    category_colour = staticmethod(category_colour)
+    status = STATUS
+
+    @property
+    def framed(self) -> bool:
+        """Drawn by designs.py. Small windows and the classic design are drawn here."""
+        return not LOOK.classic and (self.size.width or self.app.size.width) >= 110
+
+    def event_label(self) -> str:
+        return clean(self.app.event_name, 30) or "ctfsolve"
+
+    def entitle(self, selector: str, title: Text) -> None:
+        if self.titled.get(selector) != title:
+            self.titled[selector] = title
+            self.query_one(selector).border_title = title
+
+    def section(self, selector: str, drawn: tuple[Text, Text]) -> None:
+        """A title in the border, or above the content in a design without borders."""
+        title, text = drawn
+        if LOOK.frames:
+            self.entitle(selector, title)
+        self.paint(selector, text)
+
+    def restyle(self) -> None:
+        """Everything was drawn in another design: draw it again. Selection, view and sizes stay."""
+        for cache in (self.painted, self.titled, self.lane_painted, self.spinner_shown):
+            cache.clear()
+        self.table_width = self.feed_width = self.log_width = 0
+        self.log_cid = None
+        self.place()
+        self.call_after_refresh(self.tick)
+
+    def recolour(self, change: Callable[[Text], None]) -> None:
+        for line in {id(t): t for lines in (self.feed, self.fresh_feed, self.fresh_log, *self.logs.values()) for t in lines}.values():
+            change(line)
 
     # layout -----------------------------------------------------------------------------
 
@@ -1254,6 +1390,16 @@ class Dashboard(Screen):
             cw = max(24, (card.content_size.width or (width // max(1, self.lane_cols) - 4)))
             is_sel = cid == sel
             card.set_class(is_sel, "-selected")
+            if self.framed:
+                card.set_class(bool(exit_info) and exit_info[0] is Status.SOLVED, "-solved")
+                card.set_class(not exit_info and r.status is Status.TRIAGE, "-triage")
+                card.set_class(bool(exit_info) and exit_info[0] is not Status.SOLVED, "-leaving")
+                drawn = designs.card(self, r, exit_info, cw, now)
+                if self.lane_painted.get(cid) != drawn:
+                    self.lane_painted[cid] = drawn
+                    card.border_title = drawn[0]
+                    card.update(drawn[1])
+                continue
 
             if exit_info and exit_info[0] is Status.SOLVED:
                 _, started, until, pts, model = exit_info
@@ -1387,7 +1533,11 @@ class Dashboard(Screen):
         symbol, label, colour = STATUS[r.status]
         text = f"{symbol} {label}"
         if r.flash_until > now:
-            return text, f"bold #04130a on {GOOD}"
+            return text, f"bold #04130a on {GOOD}"          # dark on green in every design
+        if not LOOK.classic:
+            if self.animated and r.status is Status.SOLVING:
+                text = f"{designs._spin(self)} {label}"
+            return text, f"bold {colour}" if r.live or r.status is Status.NEEDS_YOU else colour
         if not self.animated:
             return text, colour
         _, _, _, accent = theme_palette(self.app)
@@ -1501,6 +1651,9 @@ class Dashboard(Screen):
     def draw_side(self) -> None:
         box = self.query_one("#log", RichLog)
         cid, width = self.selected(), box.content_size.width
+        if self.framed and LOOK.frames and (r := self.rows.get(cid)):
+            self.entitle("#side", designs.title(LOOK, self.query_one("#side").size.width + 2, [f"Selected: {r.name}"],
+                                                [f"{r.category}, {r.points} pts"]))
         if not width:
             self.log_cid = None
             return
@@ -1567,7 +1720,7 @@ class Dashboard(Screen):
             self.fresh_feed = deque(self.feed, maxlen=FEED_LINES)
         if width:
             for line in self.fresh_feed:
-                box.write(line)
+                box.write(designs.tag(LOOK, line))
             self.fresh_feed.clear()
 
     def draw_feed_bar(self, now: float) -> None:
@@ -1594,6 +1747,8 @@ class Dashboard(Screen):
     def draw_pipeline(self) -> None:
         pipe = self.query_one("#pipeline", Static)
         width = pipe.content_size.width or (self.size.width or self.app.size.width or 160)
+        if self.framed:
+            return self.section("#pipeline", designs.pipeline(self))
         if width < 110:
             return
         _, surface, fg, accent = theme_palette(self.app)
@@ -1725,7 +1880,23 @@ class Dashboard(Screen):
             if used >= 0.8:
                 line.append("  !", style=f"bold {col}")
 
+    def draw_countdown(self, now: float) -> None:
+        box = self.query_one("#countdown", Static)
+        shown = bool(self.framed and self.ctl.opens_at)
+        if box.display != shown:
+            box.display = shown
+        if shown:
+            self.section("#countdown", designs.countdown(self, now, (self.size.width or self.app.size.width) - 4))
+
     def draw_head(self, now: float) -> None:
+        self.draw_countdown(now)
+        if self.framed:
+            title, line = designs.head(self, now)
+            self.section("#head", (title, line if LOOK.frames else Text.assemble(title, "\n", line)))
+            if LOOK.frames:
+                self.entitle("#table", designs.title(LOOK, 60, ["Challenges"]))
+                self.entitle("#feed-wrap", designs.title(LOOK, 60, [f"Activity feed  {len(self.feed)}"]))
+            return self.draw_waves(now)
         solved = sum(r.status is Status.SOLVED for r in self.rows.values())
         active = sum(r.live for r in self.rows.values())
         needs = sum(r.status is Status.NEEDS_YOU for r in self.rows.values())
@@ -2036,6 +2207,7 @@ class Dashboard(Screen):
 
 class PlayApp(App):
     TITLE = "ctfsolve play"
+    BINDINGS = [Binding("f2", "design", "Design", show=False)]
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen { background: $background; color: $foreground; }
@@ -2208,7 +2380,14 @@ class PlayApp(App):
     RichLog { background: $background; scrollbar-size-vertical: 1; }
     #only-head { height: 1; padding: 0 1; background: $panel; }
     #only-writeup { height: 1fr; display: none; background: $surface; padding: 0 1; }
-    #say { margin: 0 1; }
+    #talk { height: 1fr; }
+    #talk #only-log { width: 1fr; height: 100%; }
+    #context { display: none; width: 42; height: 100%; padding: 0 1; scrollbar-size-vertical: 1; }
+    #context-text { height: auto; }
+    #answer-row { display: none; height: 1; padding: 0 1; }
+    #say-row { height: auto; }
+    #say { margin: 0 1; width: 1fr; }
+    #countdown { display: none; height: 8; padding: 0 1; }
     #only-log { height: 1fr; background: $surface; padding: 0 1; }
     #log { height: 1fr; background: $surface; padding: 0 1; }
 
@@ -2289,7 +2468,7 @@ class PlayApp(App):
     .fields .effort { width: 14; }
     .fields .retries { width: 5; }
     SettingsScreen .bar { background: $panel; padding: 0 2; height: auto; min-height: 1; max-height: 3; }
-    """
+    """ + designs.css()
 
     def __init__(self, make_controller: Callable[[ConnectInfo, PlayConfig], Controller], cfg: PlayConfig,
                  config_path: Path | None = None, prefill: ConnectInfo | None = None) -> None:
@@ -2342,7 +2521,13 @@ class PlayApp(App):
             return clean(message)
         self.cfg = cfg
         self.event_name = urlsplit(info.url).hostname or ""
+        self.chat.control(self.controller, self.apply_config, self.set_design)
+        self.chat.on_question = self.chat_asks
         return None
+
+    def chat_asks(self, question: str) -> None:
+        if not isinstance(self.screen, ChatScreen):
+            self.notify(f"The chat asks: {clean(question)} (press a)", severity="warning", timeout=15, markup=False)
 
     async def stop_controller(self) -> None:
         if self.controller:
@@ -2360,9 +2545,51 @@ class PlayApp(App):
         self.apply_look()
 
     def dark_themes(self) -> list[str]:
-        return [n for n, t in self.available_themes.items() if t.dark and not t.ansi and "|" not in n]
+        return [n for n, t in self.available_themes.items() if t.dark and not t.ansi and "|" not in n
+                and not n.startswith("design-")]
+
+    @property
+    def design(self) -> designs.Design:
+        return LOOK
+
+    def set_design(self, name: str) -> str:
+        """Change the design now and for this event. Nothing else is touched."""
+        name = name.strip().lower()
+        if name not in designs.DESIGNS:
+            return "Designs: " + ", ".join(designs.DESIGNS)
+        self.cfg.look.design = name
+        if self.controller:
+            self.controller.cfg.look.design = name
+        self.apply_look()
+        if self.config_path:
+            try:
+                config.save(self.cfg, self.config_path)
+            except (OSError, ConfigError) as e:
+                log.error("the design was not saved: %s", type(e).__name__)
+        return f"Design: {name}, {designs.DESIGNS[name].about}"
+
+    def action_design(self) -> None:
+        order = list(designs.DESIGNS)
+        self.notify(self.set_design(order[(order.index(LOOK.name) + 1) % len(order)]), timeout=2)
 
     def apply_look(self) -> None:
+        design = designs.DESIGNS.get(self.cfg.look.design) or designs.DESIGNS[designs.DEFAULT]
+        recolour = use_design(design, self.accent)
+        for name in designs.DESIGNS:
+            self.set_class(name == design.name, f"-design-{name}")
+        self.apply_theme(design)
+        for screen in self.screen_stack:
+            if isinstance(screen, Dashboard):
+                screen.recolour(recolour)
+            if screen.is_mounted and hasattr(screen, "restyle"):
+                screen.restyle()
+
+    def apply_theme(self, design: designs.Design) -> None:
+        if not design.classic:
+            self.accent = design.theme.accent
+            self.register_theme(design.theme)
+            self.theme = design.theme.name
+            return
         look = self.cfg.look
         self.accent = look.accent if HEX_RE.fullmatch(look.accent) else DARK.accent
         base = self.available_themes[look.theme if look.theme in self.dark_themes() else DARK.name]

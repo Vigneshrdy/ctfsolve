@@ -12,7 +12,7 @@ from unittest import mock
 
 from textual.widgets import Button, Checkbox, Collapsible, DataTable, Input, Markdown, Select, Static
 
-from ctfsolve.play import config, tui
+from ctfsolve.play import config, designs, tui
 from ctfsolve.play.bus import Bus, Event
 from ctfsolve.play.chat import Chat
 from ctfsolve.play.control import ConnectError, ConnectInfo
@@ -90,14 +90,16 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         asyncio.get_running_loop().set_debug(False)      # its slow-callback warnings drown the results
 
-    def app(self, prefill=INFO, items=None, error=None, cfg=None):
+    def app(self, prefill=INFO, items=None, error=None, cfg=None, design="classic"):
         def make(info, cfg):
             fake = Fake(info, cfg, self.dir / f"s{len(self.fakes)}.sqlite", error, chals() if items is None else items)
             fake.config_path = self.path
             self.addCleanup(fake.db.close)
             self.fakes.append(fake)
             return fake
-        return tui.PlayApp(make, cfg or config.PlayConfig(), self.path, prefill)
+        if cfg is None:                 # these tests read the words of the classic design
+            cfg = config.PlayConfig(look=config.Look(design=design))
+        return tui.PlayApp(make, cfg, self.path, prefill)
 
     async def ready(self, pilot):
         await self.until(pilot, lambda: isinstance(pilot.app.screen, tui.Dashboard)
@@ -507,6 +509,182 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("escape")
             await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
 
+    @staticmethod
+    def screen_text(app):
+        width, height = app.size
+        return "\n".join("".join(seg.text for seg in strip) for strip in app.screen._compositor.render_strips(app.size))
+
+    async def feed_all(self, app, items):
+        """One of everything the dashboard can show."""
+        fake, states = self.fakes[-1], [s.value for s in Status]
+        for c, state in zip(items, states):
+            fake.db.set(c.id, status=state, stage=1, reason="why " + EVIL)
+            fake.bus.emit("chal", c.id, status=state, stage=1, model="claude-haiku-5-5", turns=3)
+            fake.bus.emit("run", c.id, cmd="ls " + EVIL, exit_code=1, chars=4, preview="x")
+        fake.bus.emit("usage", "c0", input=900, cost=1.0)
+        fake.bus.emit("score", score=12, rank=3)
+        fake.bus.emit("notice", level="warning", text="Rate limited")
+        fake.bus.emit("submit", "c1", status="wrong", masked="f{..}")
+
+    async def every_screen(self, design):
+        """Names, states and numbers are visible in each design, size and view, and no frame is broken."""
+        for size in ((80, 24), (110, 30), (160, 50), (230, 60)):
+            with self.subTest(design=design, size=size):
+                items = chals(len(Status))
+                items[0].name = EVIL
+                app = self.app(prefill=None, items=items, design=design)
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    self.assertIn("Event URL", self.screen_text(app))
+                    app.screen.query_one("#url", Input).value = INFO.url
+                    app.screen.query_one("#token", Input).value = SECRET
+                    app.screen.query_one("#rules", Checkbox).value = True
+                    app.screen.query_one("#go", Button).press()
+                    await self.ready(pilot)
+                    await self.feed_all(app, items)
+                    fake = self.fakes[-1]
+                    await pilot.pause(0.35)
+                    text = self.screen_text(app)
+                    for word in ("play.example.com", "Challenge 1", "solved"):
+                        self.assertIn(word.lower(), text.lower())
+                    self.assertNotIn(SECRET, text)
+                    for key in "2341":
+                        await pilot.press(key)
+                        await pilot.pause()
+                    fake.opens_at = time.time() + 3723
+                    fake.load, fake.waves = "auto: up to 6 at once", [time.time() + 60]
+                    await pilot.pause(0.3)
+                    if design != "classic" and size[0] >= 110:
+                        self.assertIn("██", self.screen_text(app))
+                    fake.opens_at = 0
+                    for key, screen in (("a", tui.ChatScreen), ("l", tui.LogScreen), ("c", tui.SettingsScreen), ("h", tui.Ask)):
+                        if key == "l":
+                            if size[0] < 110:
+                                continue
+                        await pilot.press(key)
+                        await self.until(pilot, lambda: isinstance(app.screen, screen))
+                        await pilot.pause()
+                        await pilot.press("escape")
+                        await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
+                    self.assertEqual(app.return_code or 0, 0)
+
+    async def test_every_screen_control(self):
+        await self.every_screen("control")
+
+    async def test_every_screen_focus(self):
+        await self.every_screen("focus")
+
+    async def test_every_screen_btop(self):
+        await self.every_screen("btop")
+
+    async def test_every_screen_phosphor(self):
+        await self.every_screen("phosphor")
+
+    async def test_every_screen_classic(self):
+        await self.every_screen("classic")
+
+    async def test_design_changes_at_any_moment(self):
+        items = chals(12)
+        app = self.app(items=items, design="control")
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            await self.feed_all(app, items)
+            await pilot.pause(0.3)
+            dash = app.screen
+            await pilot.press("3")
+            dash.select_challenge("c5")
+            dash.sizes["3:split-bottom"] = 9
+            dash.place()
+            before = dash.tokens, dash.cost, len(dash.feed), len(dash.rows)
+            for i in range(11):                             # twice around while events keep coming
+                self.fakes[-1].bus.emit("run", "c5", cmd=f"step {i}", exit_code=0, chars=1, preview="ok")
+                self.fakes[-1].bus.emit("chal", "c6", status=("solving", "waiting")[i % 2], turns=i)
+                await pilot.press("d")
+                await pilot.pause(0.05)
+            await pilot.pause(0.3)
+            self.assertEqual((dash.selected(), dash.view, dash.sizes["3:split-bottom"]), ("c5", 3, 9))
+            self.assertEqual((dash.tokens, dash.cost, len(dash.rows)), (before[0], before[1], before[3]))
+            self.assertEqual(app.design.name, "focus")
+            self.assertEqual(config.load(self.path).look.design, "focus")
+            colours = {str(s.style) for line in dash.feed for s in line.spans}
+            self.assertIn(designs.DESIGNS["focus"].theme.warning, colours)
+            self.assertNotIn(designs.DESIGNS["control"].theme.warning, colours)
+            self.assertIn("step 10", "\n".join(t.plain for t in dash.logs["c5"]))
+            # from other screens, with text half typed
+            for key, screen in (("a", tui.ChatScreen), ("l", tui.LogScreen), ("c", tui.SettingsScreen), ("h", tui.Ask)):
+                await pilot.press(key)
+                await self.until(pilot, lambda: isinstance(app.screen, screen))
+                if key in "ah":
+                    await pilot.press(*"half")
+                for _ in designs.DESIGNS:
+                    await pilot.press("f2")
+                    await pilot.pause()
+                if key in "ah":
+                    self.assertEqual(app.screen.query_one(Input).value, "half")
+                if key == "c":
+                    self.assertEqual(app.screen.query_one("#design", Select).value, "focus")
+                await pilot.press("escape")
+                await self.until(pilot, lambda: app.screen is dash)
+            await pilot.resize_terminal(80, 24)
+            await pilot.press("d")
+            await pilot.pause(0.2)
+            await pilot.resize_terminal(160, 50)
+            await pilot.press("1")
+            await pilot.pause(0.3)
+            self.assertIn("Challenge 5", self.screen_text(app))
+
+    async def test_design_on_the_login_keeps_the_input(self):
+        app = self.app(prefill=None, design="classic")
+        async with app.run_test(size=LARGE) as pilot:
+            await pilot.pause()
+            await pilot.press(*"abc", "f2")
+            await pilot.pause()
+            self.assertEqual((app.design.name, app.screen.query_one("#url", Input).value), ("control", "abc"))
+
+    def test_designs_are_complete(self):
+        self.assertIn(config.Look().design, designs.DESIGNS)
+        self.assertFalse(designs.DESIGNS["classic"].tags, "it looks as it always did")
+        for d in designs.DESIGNS.values():
+            colours = [*d.palette.values(), *dict.fromkeys(d.status_colours().values())]
+            for c in colours:
+                self.assertRegex(c, tui.HEX_RE)
+            self.assertEqual(set(d.status_colours()), set(Status))
+
+    async def test_chat_acts_and_asks_first(self):
+        """The model calls tools over HTTP as the real one does; a flag is only sent after a yes."""
+        script = [("call", "hint", {"challenge": "Challenge 1", "text": "try xor"}), ("call", "design", {"name": "btop"}),
+                  ("call", "submit", {"challenge": "c2", "flag": "ctf{no}"}), ("call", "submit", {"challenge": "c2", "flag": "ctf{yes}"}),
+                  ("say", "All done")]
+        app = self.app(design="control")
+        app.chat = Chat(lambda *a: FakeSession(*a, list(script)))
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            calls = self.fakes[-1].calls
+            await pilot.press("a")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.ChatScreen))
+            await pilot.press(*"go", "enter")
+            await self.until(pilot, lambda: app.chat.pending)
+            self.assertIn(("hint", "c1", "try xor"), calls)
+            self.assertEqual(app.design.name, "btop")
+            await pilot.pause(0.3)
+            self.assertIn("ctf{no}", self.screen_text(app))
+            await pilot.press(*"hm", "enter")               # neither yes nor no: still waiting
+            self.assertTrue(app.chat.pending)
+            app.screen.query_one("#say", Input).value = "no"
+            await pilot.press("enter")
+            await self.until(pilot, lambda: app.chat.pending and "ctf{yes}" in app.chat.pending[0])
+            self.assertFalse([c for c in calls if c[0] == "submit"])
+            await pilot.press("ctrl+b")                     # answering goes on after leaving the chat
+            await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
+            await pilot.press("a")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.ChatScreen))
+            await self.until(pilot, lambda: app.screen.query_one("#answer-row").display)
+            await pilot.pause()
+            await pilot.click("#yes")
+            await self.until(pilot, lambda: not app.chat.busy)
+            self.assertEqual([c for c in calls if c[0] == "submit"], [("submit", "c2", "ctf{yes}")])
+            self.assertEqual(app.chat.history[-1], ("claude", "All done"))
+
     async def test_writeup_next_to_the_log(self):
         app = self.app()
         async with app.run_test(size=LARGE) as pilot:
@@ -660,6 +838,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                         screen.query_one(f"#{name}", Input).value = value
                     screen.query_one("#writeup", Checkbox).value = False
                     screen.query_one("#race", Checkbox).value = True
+                    screen.query_one("#design", Select).value = "classic"
                     screen.query_one("#theme", Select).value = "nord"
                     await pilot.press("ctrl+s")
                     await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
@@ -668,7 +847,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     want.filters = config.Filters(["web", "pwn"], 50, 400)
                     want.limits.global_usd, want.limits.concurrency, want.limits.global_tokens = 12.5, 9, 1000
                     want.options.writeup, want.options.writeup_skip, want.options.race = False, ["misc"], True
-                    want.look, want.machines = config.Look("nord", "#ff8800"), cfg.machines
+                    want.look, want.machines = config.Look("classic", "nord", "#ff8800"), cfg.machines
                     self.assertEqual(config.load(self.path), want)
                     self.assertEqual(self.fakes[-1].cfg, want)
                     self.assertEqual((app.theme, app.accent), ("nord|#ff8800", "#ff8800"))
@@ -731,9 +910,9 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         items = chals(12)
         for c, name in zip(items, real):
             c.name = name
-        for size in (SMALL, LARGE):
-            tag = f"{size[0]}x{size[1]}"
-            app = self.app(prefill=None, items=items)
+        for size, design in ((s, d) for d in os.environ.get("TUI_DESIGNS", ",".join(designs.DESIGNS)).split(",") for s in (SMALL, LARGE)):
+            tag = f"{design}-{size[0]}x{size[1]}"
+            app = self.app(prefill=None, items=items, design=design)
             async with app.run_test(size=size) as pilot:
                 await pilot.pause()
                 app.save_screenshot(str(out / f"connect-{tag}.svg"))
@@ -747,8 +926,8 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                 await self.ready(pilot)
                 fake = self.fakes[-1]
                 for c, state in zip(items, states):
-                    fake.db.set(c.id, status=state)
-                    fake.bus.emit("chal", c.id, status=state, model="claude-haiku-5-5", turns=3)
+                    fake.db.set(c.id, status=state, stage=1)
+                    fake.bus.emit("chal", c.id, status=state, stage=1, model="claude-haiku-5-5", turns=3)
                 fake.db.set("c0", note="Login form is injectable: ' OR 1=1 works.\nTable users has 3 columns.")
                 for i in range(20):
                     fake.bus._subs[0](Event("usage", "c0", {"input": 900 * (i % 7), "cost": 1.03}, time.time() - i * 15))
@@ -762,6 +941,23 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                 app.screen.query_one(DataTable).move_cursor(row=app.screen.query_one(DataTable).get_row_index("c0"))
                 await pilot.pause(0.6)
                 app.save_screenshot(str(out / f"dashboard-{tag}.svg"))
+                app.screen.celebration = None
+                fake.load = "auto: up to 6 at once, CPU 36%, memory 56%"
+                await pilot.pause(0.4)
+                app.save_screenshot(str(out / f"calm-{tag}.svg"))
+                fake.opens_at = time.time() + 3723
+                await pilot.pause(0.4)
+                app.save_screenshot(str(out / f"countdown-{tag}.svg"))
+                fake.opens_at = 0
+                app.chat.history = [("you", "why is House of Cards stuck?"), ("tool", "look House of Cards\nHouse of Cards [forensics, 107]"),
+                                    ("claude", "The image has a second partition nobody mounted.\nI can send that as a hint."),
+                                    ("you", "do it"), ("tool", "hint House of Cards mount the second partition\nhint sent"),
+                                    ("claude", "Done. It is back in the queue.")]
+                await pilot.press("a")
+                await pilot.pause(0.4)
+                app.save_screenshot(str(out / f"chat-{tag}.svg"))
+                await pilot.press("escape")
+                await pilot.pause()
                 if size == SMALL:
                     await pilot.press("l")
                     await pilot.pause(0.4)

@@ -66,6 +66,7 @@ class Options:
 
 @dataclass
 class Look:
+    design: str = "control"        # one of designs.py; theme and accent belong to "classic"
     theme: str = "ctf-dark"
     accent: str = "#7dd3fc"
 

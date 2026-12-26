@@ -1043,6 +1043,38 @@ class OperatorTest(PollTest):
         self.assertIn("Correct", await e.submit("1", FLAG))
         self.assertEqual(self.status(e, "1"), "solved")
 
+    async def test_the_chat_works_in_the_sandbox(self):
+        """Alone it gets a container of its own; beside a solver it shares that one. Its output proves nothing."""
+        hold, made = asyncio.Event(), []
+
+        class Slow(FakeBox):
+            async def exec(self, cmd, timeout=60):
+                if cmd == "slow":
+                    await hold.wait()
+                return await super().exec(cmd, timeout)
+
+        def make(c, work, services):
+            made.append(c.id)
+            return Slow(work, FIND)
+        e = self.engine(FakePlatform([chal("1"), chal("2")], {"1": FLAG}), lambda m: [("run", "slow")])
+        e.make_box = make
+        e.cfg.filters.categories = ["none"]
+        await e.start()
+        self.addAsyncCleanup(e.stop)
+        await self.until(lambda: self.status(e, "2") == "skipped")
+        self.assertEqual((await e.tool("1", "run", {"cmd": "echo hi"})).strip(), "hi")
+        self.assertIn("hi", await e.tool("1", "run", {"cmd": "echo hi"}))
+        self.assertEqual((made, FakeBox.live), (["1"], 1))
+        await e.tool("2", "run", {"cmd": "echo hi"})
+        self.assertEqual((made, FakeBox.live), (["1", "2"], 1), "only the last one is kept")
+        self.assertEqual({r["stage"] for r in e.db.runs("1")}, {0})
+        await e.retry("2")
+        e.cfg.filters.categories = []
+        await self.until(lambda: "2" in e.active and self.sessions and e.active["2"].runs)
+        self.assertIn("hey", await e.tool("2", "run", {"cmd": "echo hey"}))
+        self.assertEqual(made.count("2"), 1)
+        hold.set()
+
     async def test_race_is_off_by_default_and_limited_to_two(self):
         p = FakePlatform([chal("1")], {"1": FLAG})
         hold = asyncio.Event()

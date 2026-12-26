@@ -1,4 +1,4 @@
-"""Minimal MCP server (streamable HTTP, JSON answers) exposing exactly three tools: run, view and submit.
+"""Minimal MCP server (streamable HTTP, JSON answers). A solver gets exactly three tools: run, view and submit.
 
 One server per orchestrator, bound to loopback. Every solver session gets its own unguessable path, so one solver
 cannot act on another challenge. Sandboxes have no route to the host, so challenge code cannot reach this port.
@@ -47,6 +47,7 @@ class _Server(ThreadingHTTPServer):
 class ToolServer:
     def __init__(self) -> None:
         self._handlers: dict[str, Handler] = {}
+        self._tools: dict[str, list[dict]] = {}     # only for sessions with other tools than a solver
         self._calls: dict[str, set[asyncio.Task]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._http: ThreadingHTTPServer | None = None
@@ -102,15 +103,18 @@ class ToolServer:
             self._http.server_close()
             self._http = None
 
-    def register(self, handler: Handler) -> tuple[str, str]:
-        """Return (key, url) for one solver session."""
+    def register(self, handler: Handler, tools: list[dict] | None = None) -> tuple[str, str]:
+        """Return (key, url) for one session."""
         key = secrets.token_urlsafe(32)
+        if tools is not None:
+            self._tools[key] = tools
         self._handlers[key] = handler
         return key, f"http://127.0.0.1:{self._http.server_port}/{key}"
 
     async def unregister(self, key: str) -> None:
         """Revoke a session: no new calls, and calls still running (a command, a submission waiting) are stopped."""
         self._handlers.pop(key, None)
+        self._tools.pop(key, None)
         calls = self._calls.pop(key, set())
         for t in calls:
             t.cancel()
@@ -136,7 +140,7 @@ class ToolServer:
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {}}, "serverInfo": {"name": "ctf", "version": "1"}}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": self._tools.get(key, TOOLS)}
         elif method == "tools/call":
             result = self._call(key, handler, params)
         elif method == "ping":

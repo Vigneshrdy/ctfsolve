@@ -41,9 +41,15 @@ the challenge shows `needs you` with the candidate.
 **What a solver can reach.** Only the services that the platform lists for its challenge. Not the internet, this machine, the
 platform or other challenges. `--local-lab` permits services with private addresses.
 
-**Chat.** `a` opens a chat with Claude that knows the state of the run and the selected challenge; solving goes on meanwhile.
-`ctfsolve chat` does the same in a terminal, in any folder. It can only talk: it has no tools and changes nothing. Its tokens are
-shown in the chat and are not part of the run's totals.
+**Chat.** `a` opens a chat with Claude that knows the run and can control it: ask why a challenge is stuck, or tell it to send a
+hint, retry, skip, pause, check for new challenges, set wave times, change models or limits, or run commands in the sandbox of a
+challenge. Each action is shown. It asks before it submits a flag or changes settings (type `yes` or `no`), because it reads text of
+hostile challenges. `esc` stops an answer, `ctrl+b` goes back while it works, `/clear`, `/model` and `/help` are commands. The last
+messages are kept with the event. `ctfsolve chat` in a terminal, in any folder, can only talk. The chat's tokens are shown there and
+are not part of the run's totals.
+
+**Designs.** `d` (or `f2` on any screen) changes the design at any moment: `control` (the default), `focus`, `btop`, `phosphor` and
+`classic`. `c` has them in a list. The event remembers it; "Save, also for new events" makes it the default.
 
 **Look.** The interface is animated (about a fifth of one CPU core). `TEXTUAL_ANIMATIONS=none` turns all motion off.
 

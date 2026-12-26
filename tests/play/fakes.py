@@ -121,14 +121,17 @@ class FakeSession:
                 if not isinstance(step, tuple):
                     yield step
                     continue
-                kind, arg = step
+                kind, arg, *more = step
                 if kind == "say":
                     yield self._turn(arg, "end_turn")
                     yield Done(arg)
                     break
                 yield self._turn()
-                key = {"run": "cmd", "submit": "flag"}[kind]
-                reply = await asyncio.to_thread(call_tool, self.url, kind, {key: arg})
+                if kind == "call":              # any tool: ("call", name, arguments)
+                    kind, args = arg, more[0]
+                else:
+                    args = {{"run": "cmd", "submit": "flag"}[kind]: arg}
+                reply = await asyncio.to_thread(call_tool, self.url, kind, args)
                 self.messages.append(reply)
                 over = "STAGE OVER" in reply
             else:

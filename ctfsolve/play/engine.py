@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -160,6 +161,8 @@ class Engine:
         self.meter, self.governor = meter, Governor(cfg.limits.concurrency)
         self.memory = memory
         self._disk_low = False
+        self._box_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._chat_box = ""             # the challenge whose container the operator's chat used last
         self._unlearned: set[str] = set()       # writing a lesson failed; the next start tries again
         self._learn_after = 0.0
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
@@ -569,7 +572,7 @@ class Engine:
 
     async def _trim(self) -> None:
         """Remove containers of finished challenges, then the oldest idle ones above the limit."""
-        idle = [k for k in self.boxes if k not in self.active]
+        idle = [k for k in self.boxes if k not in self.active and k != self._chat_box]
         revoked, self._revoked = self._revoked, set()
         closed = [k for k in idle if self.db.state(k)["status"] not in OPEN or k in revoked]
         kept = [k for k in idle if k not in closed]
@@ -704,6 +707,10 @@ class Engine:
         return work, evidence
 
     async def _box(self, chal: Chal, services: list[Service]) -> Box:
+        async with self._box_locks[chal.id]:        # the operator's chat may want it at the same moment
+            return await self._open_box(chal, services)
+
+    async def _open_box(self, chal: Chal, services: list[Service]) -> Box:
         a = self.active.get(chal.id)
         if chal.id in self.boxes and a and a.runs:      # a racer shares the running container
             return self.boxes[chal.id]
@@ -1057,6 +1064,25 @@ class Engine:
             self._halt(cid)
             self._record_solve(cid)
         return res.text
+
+    async def tool(self, cid: str, name: str, args: dict) -> str | bytes:
+        """`run` or `view` for the operator's chat, in the challenge's own container and under its rules. Beside a running
+        solver it shares that container; otherwise one is started, and kept until the chat turns to another challenge."""
+        if self._host(cid).remote:
+            return "this challenge is being solved on another machine; its container cannot be used from here"
+        chal = self.db.chal(cid)
+        services, _ = await asyncio.to_thread(self.parse_services, chal)
+        if (old := self._chat_box) not in ("", cid) and old not in self.active:
+            await self._drop_box(old)
+        self._chat_box = cid
+        a = self.active.get(cid)
+        async with self._box_locks[cid]:            # a solver may be starting it right now
+            box = self.boxes.get(cid) if a else None    # never restart what a solver is using
+        if a and box is None:
+            return "its container is just starting; try again in a few seconds"
+        box = box or await self._box(chal, services)
+        tools = Tools(chal, box, self.db, self.gate, self.bus, self.cfg, self._paths(cid)[1], 0, "chat")
+        return await tools(name, args)
 
     async def set_config(self, cfg: PlayConfig) -> None:
         cfg.validate()
