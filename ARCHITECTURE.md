@@ -15,9 +15,10 @@ engine.py    schedule, stages, budgets, pause/resume, machines  ----> bus.py ---
     |                                                                 (events; never holds plain flags)
 worker.py    one stage: caps, loop detection, handoff note
     |-- backends.py   claude / codex / opencode as a child process with its own tools switched off
-    |-- mcp.py        loopback tool server: `run` and `submit`, one unguessable key per session
+    |-- mcp.py        loopback tool server: `run`, `view` (an image from /work) and `submit`, one unguessable key per session
     |-- box.py        one container per challenge; one TCP forwarder per listed service
     `-- gate.py       the only caller of platform.submit
+memory.py    lessons from finished challenges, kept across events
 db.py        challenges, commands, submissions, token usage, settings of the run
 remote.py    the same stage on another machine: signed HTTP over the tailnet
 tui.py       terminal interface: one live lane per running solver, table, log, settings; tui_art.py draws its animated parts
@@ -39,6 +40,10 @@ Rules that hold everywhere:
   nudge, waiting hint) the pause, the budget and the usage limit are checked again; a tool reply also waits for a pause and
   asks for the handoff note once the budget is used up. The global budget is a threshold for starting
   requests, not a hard ceiling: what each running session has already asked for, and its note, still gets spent.
+- **Memory.** A finished challenge is condensed by the first stage's model into SIGNS, METHOD, TRAPS, FIRST. Its flags are removed
+  before and after that call. Lookup is TF-IDF similarity without a model; at most two lessons enter the first message, as
+  advice. A lesson shown four times without a solve is retired. Comparisons of solvers run with `--no-memory`.
+- **Disk.** Below 5 GB free, attachments are not saved and commands that keep writing are killed. The dashboard says so.
 - **Workers** run a stage with their own login and Docker, decide again which services are allowed, and send every command back. The orchestrator submits flags and only the platform confirms a solve, but it judges the output that a worker reports: whoever holds the worker key is trusted that far, and a dishonest worker could spend attempts, never the last one.
   They ask the orchestrator before each submission and each model request, and cannot make it accept a solve. A submission is
   judged by the outputs the worker had sent when it asked. Both machines must run the same version.

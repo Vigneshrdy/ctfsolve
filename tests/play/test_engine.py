@@ -1355,6 +1355,14 @@ class OpeningTest(Base):
         await self.polling([30], lambda t: PlatformError("HTTP 429", 60) if t < 40 else [], 200)
         self.assertEqual(self.asked[:2], [20, 80])
 
+    async def test_a_full_disk_is_reported_once(self):
+        e = self.engine(FakePlatform([], {}), {})
+        self.addAsyncCleanup(e.stop)
+        for free in (4, 3, 50, 4):
+            with mock.patch.object(engine_mod.shutil, "disk_usage", return_value=mock.Mock(free=free * 1024 ** 3)):
+                e._check_disk()
+        self.assertEqual(sum("disk almost full" in ev.data.get("text", "") for ev in self.events), 2)
+
     async def test_check_now(self):
         p = FakePlatform([chal("1")], {})
         e = self.engine(p, {})

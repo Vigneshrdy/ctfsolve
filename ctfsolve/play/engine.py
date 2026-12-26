@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Callable
 
 from . import flags, memory, prompts
 from .backends import Session
+from .box import MIN_FREE
 from .bus import Bus
 from .config import PlayConfig, Stage, save
 from .control import ConnectError, wave_times
@@ -157,6 +159,7 @@ class Engine:
         self._hold = 0.0                                # no request for the list before this time.time() value
         self.meter, self.governor = meter, Governor(cfg.limits.concurrency)
         self.memory = memory
+        self._disk_low = False
         self._unlearned: set[str] = set()       # writing a lesson failed; the next start tries again
         self._learn_after = 0.0
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
@@ -237,6 +240,7 @@ class Engine:
         try:
             if self.meter:
                 self._loops.append(asyncio.create_task(self._govern(), name="load"))
+            self._check_disk()
             chals = await self._wait_open()
             self._intake(chals)
             await self._recheck({c.id for c in chals})
@@ -361,6 +365,14 @@ class Engine:
             self._hold, due = now + max(again, 3), now + max(delay, again)
             await self._nap(lambda: due)
 
+    def _check_disk(self) -> None:
+        """Below this limit attachments are not saved and commands that write much are killed (see box.py)."""
+        low = (free := shutil.disk_usage(self.root).free) < MIN_FREE
+        if low and not self._disk_low:
+            self.bus.emit("notice", level="error", text=f"disk almost full: {free / 1024 ** 3:.1f} GB free, "
+                          f"{MIN_FREE / 1024 ** 3:.0f} GB needed; downloads and solvers fail until you free some")
+        self._disk_low = low
+
     async def _nap(self, until: Callable[[], float]) -> None:
         """Wait for a time.time() value, which may change meanwhile, or for the operator's check_now()."""
         while (left := until() - time.time()) > 0 and not self._poke.is_set():
@@ -433,6 +445,7 @@ class Engine:
             if not failed:
                 self._hold = 0.0
             await self._nap(lambda: self._next_poll(last, delay))
+            self._check_disk()
             try:
                 chals = await self.platform.poll(fresh=self._kept())
                 if new := [clean(c.name)[:40] for c in chals if self.db.chal(c.id) is None]:

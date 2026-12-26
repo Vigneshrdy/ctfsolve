@@ -137,6 +137,21 @@ class LearnTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.sessions[0].closed)
         self.assertEqual([r["turns"] for r in db.usage("1") if r["stage"] == 0], [1], "its cost is counted")
 
+    async def test_the_command_that_found_the_flag_is_always_shown(self):
+        db = self.event()
+        for n in range(2, 40):
+            out = self.dir / f"{n}.txt"
+            out.write_text(f"noise {n}\n" * 300 + (f"bit 2, columns: {FLAG}\n" if n == 9 else "") + "tail\n" * 300)
+            db.add_run("1", n, 1, f"python3 try{n}.py", 0, out)
+        (self.dir / "1.txt").write_text("nothing yet\n")
+        text = memory.record(db, "1", True)
+        self.assertIn("python3 try9.py\n(exit 0; THIS COMMAND PRINTED THE FLAG)", text)
+        self.assertIn("bit 2, columns: <flag>", text)
+        self.assertEqual(text.count("THIS COMMAND"), 1)
+        self.assertNotIn("s3cret", text)
+        self.assertNotIn("try20.py", text)
+        self.assertLess(len(text), 10_000)
+
     async def test_a_flag_that_is_an_ordinary_word(self):
         self.reply = LESSON + "\nThe photo shows Paris."
         db = self.event()

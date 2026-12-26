@@ -161,18 +161,29 @@ def _redact(db: DB, cid: str, text: str) -> str:
     return text
 
 
+def _output(path: Path) -> str:
+    if not path.exists():
+        return ""
+    with open(path, "rb") as f:
+        return f.read(2_000_000).decode(errors="replace")
+
+
 def record(db: DB, cid: str, solved: bool) -> str:
     """What the lesson is made from: the text, triage, notes and commands, without flags."""
     chal, st = db.chal(cid), db.state(cid)
     runs = [r for r in db.runs(cid) if r["stage"] > 0]
+    found = [f for r in db.submissions(cid) if r["status"] in ("correct", "already_solved")
+             for f in (r["flag"], flags.body_of(r["flag"])) if f and len(f) > 5]
+    outs = {r["n"]: _output(Path(r["evidence"])) for r in runs}
+    winner = next((r["n"] for f in found for r in runs if f in outs[r["n"]]), None)
     steps = []
-    for r in runs[:4] + runs[4:][-10:]:         # how it began, and what decided it
-        path = Path(r["evidence"])
-        out = ""
-        if path.exists():
-            with open(path, "rb") as f:
-                out = clean(f.read(4000).decode(errors="replace")).strip()[:350]
-        steps.append(f"$ {clean(r['cmd'])[:1200]}\n(exit {r['exit_code']}) {out}")
+    for r in [r for i, r in enumerate(runs) if i < 4 or i >= len(runs) - 10 or r["n"] == winner]:  # the start and the end
+        won = r["n"] == winner
+        out = _redact(db, cid, clean(outs[r["n"]] if won else outs[r["n"]][:4000])).strip()     # before any cut
+        if won and (at := out.find("<flag>")) > 500:                                            # late in a long output
+            out = f"{out[:200]}\n...\n{out[at - 300:at + 300]}"
+        steps.append(f"$ {clean(r['cmd'])[:4000 if won else 1200]}\n(exit {r['exit_code']}"
+                     f"{'; THIS COMMAND PRINTED THE FLAG' if won else ''}) {out[:900 if won else 350]}")
     text = "\n\n".join([
         f"Challenge: {chal.name} [{chal.category}]", clean(chal.description).strip()[:1500],
         f"Result: {'solved' if solved else 'NOT solved: ' + clean(st['reason'])[:200]}", "Triage:\n" + st["brief"][:900],
