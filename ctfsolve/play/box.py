@@ -450,6 +450,11 @@ class DockerBox:
         await _docker("start", name)
         await _docker("exec", name, "timeout", "20", "sh", "-c", "until [ -e /tmp/ready ]; do sleep 0.05; done")
 
+    async def limit(self, cpus: float) -> None:
+        if abs(cpus - float(self.cpus)) > 0.2 * float(self.cpus):
+            self.cpus = str(cpus)
+            await _docker("update", "--cpus", self.cpus, self.name, check=False)
+
     async def exec(self, cmd: str, timeout: int = 60) -> ExecResult:
         raw = cmd.encode("utf-8", "replace")
         if b"\0" in raw or len(raw) > 100_000:            # the kernel caps one argument at 128 KiB

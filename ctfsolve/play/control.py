@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -16,6 +17,24 @@ class ConnectError(Exception):
     """Login or setup failed. The message is shown to the operator, so it must not contain secrets."""
 
 
+def start_time(text: str, now: datetime | None = None) -> float | None:
+    """10:30, 10:30 pm or 2026-12-27 10:30, local time. None if empty, 0 if it has begun."""
+    text, now = " ".join(text.split()).upper(), now or datetime.now()
+    if text in ("", "NOW"):
+        return 0.0 if text else None
+    for form in ("%Y-%m-%d %H:%M", "%H:%M", "%I:%M %p", "%I:%M%p"):
+        try:
+            at = datetime.strptime(text, form)
+        except ValueError:
+            continue
+        if "%Y" not in form:
+            at = datetime.combine(now.date(), at.time())
+            if now - at > timedelta(hours=12):          # 09:00 typed in the evening means tomorrow
+                at += timedelta(days=1)
+        return at.timestamp() if at > now else 0.0
+    raise ValueError("Start time: write 10:30 or 2026-12-27 10:30, or leave it empty")
+
+
 @dataclass
 class ConnectInfo:
     url: str = ""
@@ -23,6 +42,7 @@ class ConnectInfo:
     username: str = ""
     password: str = field(default="", repr=False)
     rules_ok: bool = False                           # operator confirmed that the event allows AI agents
+    start: str = ""                                  # when the event begins, see start_time()
     saved: str = ""                                  # what the event folder already holds, shown at the login
 
     def problem(self) -> str | None:
@@ -38,6 +58,10 @@ class ConnectInfo:
             return "Do not put login details in the URL"
         if not self.token and not (self.username and self.password):
             return "Enter a token, or a username and password"
+        try:
+            start_time(self.start)
+        except ValueError as e:
+            return str(e)
         if not self.rules_ok:
             return "Confirm that this event's rules allow AI agents"
         return None
@@ -50,8 +74,11 @@ class Controller(Protocol):
     db: DB
     cfg: PlayConfig
     started: float
+    opens_at: float         # time.time() value while waiting for the event to begin, else 0
+    load: str               # what the automatic concurrency does, or ""
 
     def transcripts(self, cid: str) -> list[Path]: ...      # one file per stage, in order; kept between runs
+    def writeup(self, cid: str) -> Path | None: ...         # where it is or will be
     async def start(self) -> None: ...            # connect, download, then solve; returns after connecting;
     #                                               raises ConnectError with a safe message
     async def stop(self) -> None: ...             # clean shutdown, state stays resumable; also called after a failed start

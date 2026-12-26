@@ -26,7 +26,7 @@ mkdir my-ctf && cd my-ctf && ctfsolve                     # this folder is the e
 CTF_TOKEN=... .venv/bin/ctfsolve play https://ctf.example --rules-allow-ai --headless --until-done
 ```
 
-Results are in `runs/<event>/`: `flags.json`, and `<category>/<challenge>/writeup.md` for each solve. The state, all command
+Results are in `runs/<event>/`: `flags.json`, and `writeups/<category>/<challenge>.md` for each solve. The state, all command
 output and the transcripts are in `runs/<event>/.ctfsolve/` (private to you; it holds candidate flags).
 
 **How a challenge is solved.** A script without a model looks through the files first. Then one model session at a time works
@@ -43,6 +43,17 @@ platform or other challenges. `--local-lab` permits services with private addres
 
 **Look.** The interface is animated (about a fifth of one CPU core). `TEXTUAL_ANIMATIONS=none` turns all motion off.
 
+**Before the event.** Enter the login and the start time (or `ctfsolve --start 10:30`) and leave it open. It checks the login
+at once, shows a countdown, and asks for the challenges from about 3 minutes before the start: every 20 s, once right after the
+start, then every 5 s for a minute. Most platforms do not hand them out earlier. It waits longer if the platform says so.
+
+**New challenges.** The list is read every 20 s. New challenges are downloaded and solved, new hints and files reopen parked
+ones, and removed ones are stopped.
+
+**Load.** The number of parallel challenges follows this computer: it rises while less than half of the CPU is busy, and falls
+above 65%, or when memory runs low. After 2 minutes without key or mouse (KDE) these are 75% and 90%. There is always at least
+one. The CPU limit of the containers follows too. `--concurrency N` or the settings turn this off.
+
 **Views.** `1` everything, `2` solvers, `3` challenges, `4` logs. Drag the line between two sections to resize them,
 double-click it to undo. The event folder remembers both.
 
@@ -52,7 +63,7 @@ them the default (`~/.config/ctfsolve/config.toml`).
 **Keys.** `p` pause, `s` skip, `r` retry, `x` race a second model, `h` hint, `f` submit a flag, `o` open the files, `w` live
 window of the solver, `l`, Enter or a click: everything done on that challenge (`w` there: its writeup), `c` settings (saved to `config.toml`), `q` quit.
 
-**Limits.** `--concurrency` (6), `--budget` (list-price dollars, no limit by default), `--category`, `--only ID`, `--min-points`,
+**Limits.** `--concurrency` (automatic), `--budget` (list-price dollars, no limit by default), `--category`, `--only ID`, `--min-points`,
 `--max-points`, `--stages`. Dollar figures are list prices for comparison; on a subscription nothing is billed per token.
 
 **Phone dashboard.** `--web <tailnet-ip>:7800`. The key is in `runs/<event>/.ctfsolve/web.key`. It shows progress and allows

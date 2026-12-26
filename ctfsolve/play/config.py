@@ -35,6 +35,8 @@ class Stage:
 @dataclass
 class Limits:
     concurrency: int = 6
+    auto: bool = True              # adjust it to the load of this computer, between 1 and auto_max
+    auto_max: int = 12
     global_usd: float = 0.0       # list-price equivalent; 0 = no limit
     global_tokens: int = 0         # 0 = no limit
     output_chars: int = 3000
@@ -127,6 +129,8 @@ class PlayConfig:
                                   "add it to [prices] in config.toml")
             if "haiku" in s.model and s.max_context >= 100_000:
                 raise ConfigError(f"stage {i}: keep Haiku prompts under 100000 tokens")
+        if not 1 <= self.limits.auto_max <= 64:
+            raise ConfigError("the automatic maximum must be 1..64")
         names = [m.name for m in self.machines]
         if "" in names or len(set(names)) != len(names):
             raise ConfigError("every machine needs its own name")

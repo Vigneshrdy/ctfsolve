@@ -46,7 +46,8 @@ from .types import Status
 log = logging.getLogger(__name__)
 
 TICK = 0.25              # seconds between event drains & DB/table updates
-ANIM_TICK = 0.083        # ~12 FPS cap for smooth lightweight animations
+ANIM_TICK = 0.25         # every frame redraws the screen, which costs about 40 ms of CPU
+BLURRED = 8              # draw only every 8th frame while another window has the focus
 SYNC = 5.0               # seconds between DB re-reads (new challenges, dropped events)
 QUEUE = 5000             # events kept between two redraws, per queue
 BATCH = 1000             # events handled per queue in one redraw
@@ -181,7 +182,7 @@ def limit_values(cfg: PlayConfig) -> dict[str, str]:
     return {
         "categories": ", ".join(cfg.filters.categories), "min_points": str(cfg.filters.min_points),
         "max_points": str(cfg.filters.max_points), "global_usd": str(cfg.limits.global_usd),
-        "concurrency": str(cfg.limits.concurrency),
+        "concurrency": str(cfg.limits.concurrency), "auto_max": str(cfg.limits.auto_max),
     }
 
 
@@ -194,7 +195,9 @@ def limit_rows(cfg: PlayConfig) -> list[Horizontal]:
         row("Min points", box["min_points"]),
         row("Max points", box["max_points"], Label("0 = no maximum", classes="note")),
         row("Budget USD", box["global_usd"], Label("0 = no limit", classes="note")),
-        row("Concurrency", box["concurrency"]),
+        row("Concurrency", box["concurrency"], Label("at the start", classes="note")),
+        Check("Then follow the load of this computer", cfg.limits.auto, id="auto", compact=True),
+        row("  but at most", box["auto_max"]),
     ]
 
 
@@ -209,6 +212,8 @@ def read_limits(screen: Screen, cfg: PlayConfig) -> None:
         raise ConfigError("max points must not be below min points")
     cfg.limits.global_usd = number(value("global_usd"), "budget", float)
     cfg.limits.concurrency = number(value("concurrency"), "concurrency")
+    cfg.limits.auto_max = number(value("auto_max"), "automatic maximum")
+    cfg.limits.auto = screen.query_one("#auto", Checkbox).value
 
 
 # connect ------------------------------------------------------------------------
@@ -234,6 +239,8 @@ class ConnectScreen(Screen):
                 yield Label("── or sign in with credentials", classes="divider")
                 yield row("Username", Input(i.username, id="username", compact=True))
                 yield row("Password", Input(i.password, password=True, id="password", compact=True))
+                yield row("Start time", Input(i.start, placeholder="10:30 or 2026-12-27 10:30; empty = it is running",
+                                              id="start", compact=True))
                 yield Check("This event's rules allow AI agents (required)", i.rules_ok, id="rules", compact=True)
                 with Collapsible(title="Advanced", collapsed=True, id="advanced"):
                     yield from limit_rows(self.app.cfg)
@@ -295,7 +302,7 @@ class ConnectScreen(Screen):
 
         info = ConnectInfo(
             value("url").strip(), value("token").strip(), value("username").strip(),
-            value("password"), self.query_one("#rules", Checkbox).value,
+            value("password"), self.query_one("#rules", Checkbox).value, value("start").strip(),
         )
         cfg = copy.deepcopy(self.app.cfg)
         try:
@@ -906,13 +913,13 @@ class Dashboard(Screen):
             return
         self.phase += ANIM_TICK
         self.anim_frame += 1
+        if not self.app.app_focus and self.anim_frame % BLURRED:
+            return
         now = time.time()
         self.ease_counters()
         self.draw_live_widgets(now)
-        # Active row spinners and solver lane pulses update at ~4 FPS; never sorts or moves cursor
-        if self.anim_frame % 3 == 0:
-            self.draw_active_status(now)
-            self.draw_lanes(now)
+        self.draw_active_status(now)            # never sorts or moves the cursor
+        self.draw_lanes(now)
 
     def ease_counters(self) -> None:
         self.shown_tokens = tui_art.approach(self.shown_tokens, float(self.tokens), 0.28)
@@ -1171,6 +1178,8 @@ class Dashboard(Screen):
             if overflow:
                 head.append(f"  +{overflow} more", style=WARN)
             head.append("   (click a card for its log)", style=DIM)
+        if self.ctl.load:
+            head.append(f"   {self.ctl.load}", style=DIM)
         self.paint("#lanes-head", head)
 
     def draw_lanes(self, now: float) -> None:
@@ -1694,6 +1703,8 @@ class Dashboard(Screen):
             line1.append(event_label[:22], style=f"bold {fg}")
             if self.ctl.paused():
                 line1.append("  ‖ PAUSED", style=f"bold {WARN}")
+            elif self.ctl.opens_at:
+                line1.append(f"  ◷ {self.countdown(now)}", style=f"bold {accent}")
             elif self.download:
                 line1.append(f"  {self.download}", style=DIM)
             right1 = f"  #{rank_str}  {score_str} pts  {clock}"
@@ -1717,6 +1728,8 @@ class Dashboard(Screen):
             line1.append(event_label, style=f"bold {fg}")
             if self.ctl.paused():
                 line1.append("   ‖ PAUSED", style=f"bold {WARN}")
+            elif self.ctl.opens_at:
+                line1.append(f"   ◷ {self.countdown(now)}", style=f"bold {accent}")
             elif self.download:
                 line1.append(f"   ↓ {self.download}", style=accent)
             elif active:
@@ -1758,6 +1771,14 @@ class Dashboard(Screen):
             out.append(line3)
 
         self.paint("#head", out)
+
+    def countdown(self, now: float) -> str:
+        at = self.ctl.opens_at
+        if now >= at:
+            return "WAITING FOR THE EVENT TO OPEN"
+        left = int(at - now)
+        return (f"STARTS IN {left // 3600}:{left // 60 % 60:02}:{left % 60:02} "
+                f"({time.strftime('%a %H:%M', time.localtime(at))})")
 
     def draw_scope(self, now: float) -> None:
         last = int(now // BUCKET)
@@ -1887,8 +1908,7 @@ class Dashboard(Screen):
 
     def open_log(self, cid: str) -> None:
         r = self.rows[cid]
-        chal = self.ctl.db.chal(cid)
-        writeup = chal.dir / "writeup.md" if chal and chal.dir else None
+        writeup = self.ctl.writeup(cid)
         title = Text.assemble((r.name, "bold"), (f"  {r.category}, {r.points} points", DIM))
         if writeup and writeup.exists():
             title.append("   w: writeup", style=GOOD)

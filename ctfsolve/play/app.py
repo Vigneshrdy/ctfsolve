@@ -23,10 +23,11 @@ from . import backends
 from .box import DockerBox, cleanup, parse_services
 from .bus import Bus, Event
 from .config import ConfigError, Machine, PlayConfig, defaults_path, load
-from .control import ConnectError, ConnectInfo
+from .control import ConnectError, ConnectInfo, start_time
 from .db import DB
 from .engine import Engine
 from .gate import Gate
+from .load import Meter
 from .platform import CTFPlatform
 from .remote import RemoteMachine, WorkerNode, worker_key
 from .shape import clean
@@ -46,7 +47,8 @@ def add_parser(sub) -> None:
     p.add_argument("--headless", action="store_true", help="no interface, plain log lines")
     p.add_argument("--until-done", action="store_true", help="headless: exit when no work is left")
     p.add_argument("--local-lab", action="store_true", help="allow private addresses as challenge services")
-    p.add_argument("--concurrency", type=int)
+    p.add_argument("--start", default="", metavar="TIME", help="when the event begins: 10:30, '2026-12-27 10:30' or now")
+    p.add_argument("--concurrency", type=int, help="exactly this many at once, instead of following the load")
     p.add_argument("--budget", type=float, help="global budget in list-price dollars, 0 = none")
     p.add_argument("--category", action="append", help="only this category (repeatable)")
     p.add_argument("--only", action="append", metavar="ID", help="only this challenge id (repeatable)")
@@ -71,6 +73,8 @@ def configure(args) -> PlayConfig:
                                 (args.max_points, cfg.filters, "max_points")):
         if value is not None:
             setattr(section, key, value)
+    if args.concurrency is not None:
+        cfg.limits.auto = False
     if args.local_lab:
         cfg.options.local_lab = True
     if args.stages:
@@ -142,7 +146,8 @@ def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: 
         make_session=lambda stage, system, url: backends.SESSIONS[stage.backend](stage, system, url),
         parse_services=lambda c: parse_services(c, platform_url=info.url, also=platform.base_url,
                                                 local_lab=cfg.options.local_lab),
-        attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None, make_remote=make_remote)
+        attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None, make_remote=make_remote,
+        start_at=start_time(info.start), meter=Meter())
     if windows:
         holder["w"] = Windows(engine.state / "live", engine.run_id, bus)
     dash = None
@@ -279,7 +284,7 @@ def main(args) -> int:
         return 2
     password = os.environ.get("CTF_PASSWORD", "") if args.username else ""
     info = ConnectInfo(url=args.url or "", token="" if args.username else os.environ.get("CTF_TOKEN", ""),
-                       username=args.username or "", password=password, rules_ok=args.rules_allow_ai, saved=saved)
+                       username=args.username or "", password=password, rules_ok=args.rules_allow_ai, start=args.start, saved=saved)
     login = args.out / ".ctfsolve" / ".env" if args.here else None
     old = read_login(login) if login else {}
     if old.get("CTF_URL") and info.url in ("", old["CTF_URL"]):     # never send a saved login to another site

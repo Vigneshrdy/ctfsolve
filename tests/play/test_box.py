@@ -387,6 +387,13 @@ class DockerBoxTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await misc.exec("touch f && touch /tmp/f")).exit_code, 0)
         self.assertEqual((misc.work / "f").stat().st_uid, os.getuid())
 
+    async def test_cpu_limit_can_change_while_it_runs(self):
+        b = self.box()
+        await b.start()
+        for asked, got in ((0.5, 0.5), (0.55, 0.5), (1.5, 1.5)):        # small changes are not worth a call
+            await b.limit(asked)
+            self.assertEqual(int(docker("inspect", b.name, "-f", "{{.HostConfig.NanoCpus}}")), got * 1e9)
+
     async def test_exec(self):
         b = self.box("a, b:c")                            # awkward challenge names end up in the mount path
         await b.start()

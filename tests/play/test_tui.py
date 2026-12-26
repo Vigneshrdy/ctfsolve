@@ -28,7 +28,7 @@ class Fake:
     def __init__(self, info, cfg, path, error=None, chals=()):
         self.info, self.cfg, self.error, self.calls = info, cfg, error, []
         self.bus, self.db, self.started, self.is_paused = Bus(), DB(path), time.time() - 754, False
-        self.attach = None
+        self.attach, self.opens_at, self.load, self.folder = None, 0, "", path.parent
         for c in chals:
             self.db.put_chal(c)
 
@@ -44,6 +44,9 @@ class Fake:
 
     def transcripts(self, cid):
         return []
+
+    def writeup(self, cid):
+        return self.folder / f"{cid}.md"
 
     async def pause(self, on):
         self.is_paused = on
@@ -486,10 +489,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await self.until(pilot, lambda: isinstance(app.screen, tui.LogScreen) and "No model" in text())
 
     async def test_writeup_next_to_the_log(self):
-        items = chals()
-        items[0].dir = self.dir / "c"
-        items[0].dir.mkdir()
-        app = self.app(items=items)
+        app = self.app()
         async with app.run_test(size=LARGE) as pilot:
             await self.ready(pilot)
             app.screen.open_log("c0")
@@ -497,7 +497,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             page, log = app.screen.query_one("#only-writeup"), app.screen.query_one("#only-log")
             await pilot.press("w")
             self.assertEqual((page.display, log.display), (False, True), "nothing written yet")
-            (items[0].dir / "writeup.md").write_text("# How\n\n[x](https://evil.example)\n")
+            (self.dir / "c0.md").write_text("# How\n\n[x](https://evil.example)\n")
             await pilot.press("w")
             await self.until(pilot, lambda: page.display and not log.display)
             self.assertIn("How", app.screen.query_one(Markdown).source)
@@ -511,6 +511,24 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"gpt-6-luna", "my-model"} <= set(codex) and not set(codex) & set(claude))
         self.assertIn("openai/gpt-6-luna", other)
         self.assertEqual(tui.model_options("codex", cfg, "gpt-6-luna")[0][0], "gpt-6-luna")
+
+    async def test_countdown_and_start_time(self):
+        app = self.app(prefill=None)
+        async with app.run_test(size=LARGE) as pilot:
+            await self.until(pilot, lambda: isinstance(app.screen, tui.ConnectScreen))
+            for name, value in (("url", INFO.url), ("token", "t"), ("start", "soon")):
+                app.screen.query_one(f"#{name}", Input).value = value
+            app.screen.query_one("#rules", Checkbox).value = True
+            app.screen.query_one("#go", Button).press()
+            await self.until(pilot, lambda: "Start time" in self.message(app))
+            app.screen.query_one("#start", Input).value = "2099-01-01 10:30"
+            app.screen.query_one("#go", Button).press()
+            await self.ready(pilot)
+            self.assertEqual(self.fakes[-1].info.start, "2099-01-01 10:30")
+            self.fakes[-1].opens_at = time.time() + 3725
+            await self.until(pilot, lambda: "STARTS IN 1:0" in str(app.screen.query_one("#head").render()))
+            self.fakes[-1].opens_at = time.time() - 5
+            await self.until(pilot, lambda: "WAITING FOR" in str(app.screen.query_one("#head").render()))
 
     async def test_views_and_dragged_borders_are_kept(self):
         app = self.app()

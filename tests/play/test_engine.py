@@ -25,6 +25,7 @@ from ctfsolve.play.control import ConnectError
 from ctfsolve.play.db import DB
 from ctfsolve.play.engine import Engine
 from ctfsolve.play.gate import Gate
+from ctfsolve.play.platform import AuthError, PlatformError
 from ctfsolve.play.prices import cost_usd
 from ctfsolve.play.triage import TriageResult
 from ctfsolve.play.types import Chal, Service, Submit, SubmitResult
@@ -115,7 +116,7 @@ class SolveTest(Base):
         self.assertEqual((entry["flag"], entry["model"], entry["category"]), (FLAG, HAIKU, "misc"))
         self.assertGreater(entry["tokens"], 0)
         self.assertEqual(stat.S_IMODE((self.root / "flags.json").stat().st_mode), 0o600)
-        self.assertIn(FLAG, (self.root / "misc" / "chal1" / "writeup.md").read_text())
+        self.assertIn(FLAG, (self.root / "writeups" / "misc" / "chal1.md").read_text())
         self.assertTrue(self.sessions[0].closed and p.closed)
         self.assertEqual(FakeBox.live, 0)
 
@@ -866,7 +867,7 @@ class ResumeTest(Base):
         db.close()
         e = self.engine(p, {}, resume=True)
         await self.finish(e)
-        self.assertIn(FLAG, (c.dir / "writeup.md").read_text())
+        self.assertIn(FLAG, (self.root / "writeups" / "misc" / "chal1.md").read_text())
         self.assertEqual((p.sent, self.sessions), ([], []))
         self.assertEqual(json.loads((self.root / "flags.json").read_text())[0]["flag"], FLAG)
 
@@ -923,7 +924,7 @@ class PollTest(Base):
         await self.finish(e)
         self.assertEqual(self.status(e, "1"), "solved")
         self.assertFalse((self.root / "flags.json").exists())
-        self.assertFalse((self.root / "misc" / "chal1" / "writeup.md").exists())
+        self.assertFalse((self.root / "writeups" / "misc" / "chal1.md").exists())
 
     async def test_poll_revokes_a_service_while_the_solver_runs(self):
         old, new = [Service("a.example", 1, "a.example")], [Service("a.example", 2, "a.example")]
@@ -1262,6 +1263,72 @@ class HostFilesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.stage_files(chal("1", files=[self.dir / "files" / "answers.json"]), self.dir / "w")
         self.assertFalse((self.dir / "w").exists())
+
+
+class OpeningTest(Base):
+    """Waiting for the event to begin, with the clock of the test."""
+
+    def setUp(self):
+        super().setUp()
+        self.now, self.asked, self.logins = 1_000_000.0, [], 0
+        real = asyncio.sleep
+
+        async def sleep(seconds):
+            self.now += max(0, seconds)
+            await real(0)
+        self.enterContext(mock.patch.object(engine_mod, "time", mock.Mock(wraps=time, time=lambda: self.now)))
+        self.sleep = mock.patch.object(engine_mod.asyncio, "sleep", sleep)
+
+    async def opening(self, start, answers):
+        """`answers(now)` is what the platform says: a list of challenges or an exception."""
+        p = FakePlatform([], {})
+
+        async def connect():
+            self.logins += 1
+
+        async def download(dest):
+            self.asked.append(round(self.now - start))
+            res = answers(self.now - start)
+            if isinstance(res, Exception):
+                raise res
+            return res
+        p.connect, p.download = connect, download
+        e = self.engine(p, {})
+        self.addAsyncCleanup(e.stop)
+        e.opens_at = start
+        with self.sleep:
+            return e, await e._wait_open()
+
+    async def test_asks_from_three_minutes_before_and_right_after_the_start(self):
+        start = self.now + 7200
+        e, got = await self.opening(start, lambda t: [chal("1")] if t >= 0 else PlatformError("HTTP 403 not started"))
+        self.assertEqual((len(got), e.opens_at, self.logins), (1, 0, 1))
+        self.assertEqual((self.asked[0], self.asked[-1]), (-170, 1))
+        self.assertLessEqual(len(self.asked), 11, "gentle")
+        self.assertEqual(sum("not open yet" in ev.data.get("text", "") for ev in self.events), 1)
+
+    async def test_late_start_empty_list_rate_limit_and_expired_login(self):
+        start = self.now + 60
+
+        def answers(t):
+            return [] if t < 0 else PlatformError("HTTP 429", 40) if t < 10 else AuthError("expired") if t < 50 \
+                else PlatformError("HTTP 403") if t < 600 else [chal("1")]
+        _, got = await self.opening(start, answers)
+        self.assertEqual(len(got), 1)
+        late = [t for t in self.asked if t >= 0]
+        self.assertGreaterEqual(late[1] - late[0], 40, "the platform's own wait is respected")
+        self.assertGreaterEqual(self.logins, 2)
+        self.assertLessEqual(max(b - a for a, b in zip(late, late[1:])), 61)
+
+    async def test_the_start_time_survives_a_restart(self):
+        p, at = FakePlatform([], {}), time.time() + 5000
+        for given, want in ((at, at), (None, at), (0.0, 0)):
+            e = Engine(self.root, self.config(), p, resume=True, make_gate=Gate, make_box=None, make_session=None,
+                       parse_services=None, start_at=given)
+            with mock.patch.object(engine_mod, "time", time):
+                self.assertEqual(e.opens_at, want)
+            await e.stop()
+            e.db.close()
 
 
 class HeadlessTest(Base):

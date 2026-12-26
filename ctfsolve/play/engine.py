@@ -22,7 +22,9 @@ from .config import PlayConfig, Stage, save
 from .control import ConnectError
 from .db import DB
 from .gate import ABANDONED, UNCERTAIN
+from .load import Governor
 from .mcp import ToolServer
+from .platform import AuthError, PlatformError
 from .shape import clean
 from .triage import triage
 from .types import Box, Chal, Platform, Service, Status
@@ -83,6 +85,9 @@ class Host:
         self.slots, self.cap = cap if self.slots >= self.cap else min(self.slots, cap), cap
 
 
+LEAD = 170              # seconds before the start at which to begin asking for the challenges
+OPENING = 60            # seconds after the start in which they are expected any moment
+LOAD_EVERY = 5
 GONE = "no longer listed on the platform"
 
 
@@ -119,7 +124,7 @@ class Engine:
                  parse_services: Callable[[Chal], tuple[list[Service], list[str]]],
                  make_gate: Callable, cleanup: Callable | None = None, config_path: Path | None = None,
                  resume: bool = False, bus: Bus | None = None, attach: Callable | None = None,
-                 make_remote: Callable | None = None):
+                 make_remote: Callable | None = None, start_at: float | None = None, meter=None):
         self.root = Path(root)
         self.state = self.root / ".ctfsolve"
         if (self.state / "state.sqlite").exists() and not resume:
@@ -137,6 +142,11 @@ class Engine:
         self.run_id = self.db.get("run_id") or secrets.token_hex(6)
         self.db.put("run_id", self.run_id)
         self.started = time.time()
+        if start_at is not None:
+            self.db.put("start_at", start_at)
+        start_at = self.db.get("start_at", 0)
+        self.opens_at = start_at if start_at > time.time() else 0
+        self.meter, self.governor = meter, Governor(cfg.limits.concurrency)
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
         self.gate = make_gate(self.db, platform, self.bus)
         self.gate.on_solved(self._on_solved)
@@ -187,6 +197,10 @@ class Engine:
             if any(s["status"] == "correct" for s in self.db.submissions(c.id)):
                 self.db.set(c.id, status=Status.SOLVED)
                 self._record_solve(c.id)
+        for c in self.db.chals():               # they used to be next to the files of the challenge
+            if c.dir and (old := c.dir / "writeup.md").is_file() and not (new := self.writeup(c.id)).exists():
+                new.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(new)
         for ref in self.db.get("reserved", {}):     # sessions of a killed process, whose cost nobody can tell us now
             self.db.settle(ref)
         self._loops = [asyncio.create_task(self._main(), name="engine")]
@@ -209,7 +223,9 @@ class Engine:
 
     async def _main(self) -> None:
         try:
-            chals = await self.platform.download(self.root)
+            if self.meter:
+                self._loops.append(asyncio.create_task(self._govern(), name="load"))
+            chals = await self._wait_open()
             self._intake(chals)
             await self._recheck({c.id for c in chals})
             await self._score()
@@ -298,12 +314,62 @@ class Engine:
         """Challenges with a container that this process started, here or on a worker."""
         return [*self.boxes, *(k for k in self.placed if self._host(k).remote and k in self._scope)]
 
+    async def _wait_open(self) -> list[Chal]:
+        """The first listing. Platforms refuse it until the event begins, so ask gently from shortly before that."""
+        start, told, delay = self.opens_at, False, 0.0
+        while (left := start - LEAD - time.time()) > 0:
+            await asyncio.sleep(min(left, 30))          # short steps: the computer may sleep in between
+        fresh = not start                               # a login made hours ago may have expired
+        while True:
+            again = 0.0
+            try:
+                if not fresh:
+                    await self.platform.connect()
+                    fresh = True
+                chals = await self.platform.download(self.root)
+                if chals or time.time() >= start + OPENING:
+                    self.opens_at = 0
+                    return chals
+                why = "no challenges yet"
+            except PlatformError as e:
+                fresh, again, why = not isinstance(e, AuthError), e.retry_after or 0.0, str(e)
+            now = time.time()
+            if now < start:
+                delay = min(20.0, start - now + 1)      # one request right after the start
+            else:
+                delay = 5.0 if now < start + OPENING else min(60.0, max(20.0, delay * 1.5))
+            if not told:
+                told = True
+                self.bus.emit("notice", level="info", text=f"not open yet ({why}); looking again until it is")
+            await asyncio.sleep(max(delay, again))
+
+    @property
+    def load(self) -> str:
+        return self.governor.text if self.meter and self.cfg.limits.auto else ""
+
+    async def _govern(self) -> None:
+        """Follow the load of this computer. Workers on other machines are not affected."""
+        while True:
+            await asyncio.sleep(LOAD_EVERY)
+            seen, h, lim = await asyncio.to_thread(self.meter.read), self.hosts[""], self.cfg.limits
+            if not lim.auto or seen is None:
+                continue
+            self.governor.step(*seen, self._busy(h), lim.auto_max, time.monotonic())
+            if h.wanted != self.governor.slots:
+                h.wanted = self.governor.slots
+                h.resize()
+                self.wake.set()
+            boxes = [b for b in self.boxes.values() if hasattr(b, "limit")]
+            await asyncio.gather(*(b.limit(self.governor.cpus(len(boxes))) for b in boxes), return_exceptions=True)
+
     async def _poll_loop(self) -> None:
         delay = base = self.cfg.limits.poll_seconds
         while True:
             await asyncio.sleep(delay)
             try:
                 chals = await self.platform.poll(fresh=self._kept())
+                if new := [clean(c.name)[:40] for c in chals if self.db.chal(c.id) is None]:
+                    self.bus.emit("notice", level="info", text=f"{len(new)} new: {', '.join(new[:8])}")
                 for cid in self._intake(chals):
                     await self._rescope(cid)
                 await self._recheck({c.id for c in chals})
@@ -748,6 +814,11 @@ class Engine:
             self._writeup(chal, flag, model, tokens)
         self._emit_status(cid)
 
+    def writeup(self, cid: str) -> Path | None:
+        """writeups/<category>/<challenge>.md, named like the challenge's own folder."""
+        c = self.db.chal(cid)
+        return self.root / "writeups" / c.dir.parent.name / f"{c.dir.name}.md" if c and c.dir else None
+
     def _writeup(self, chal: Chal, flag: str, model: str, tokens: int) -> None:
         """Built from the recorded commands, so it costs no tokens."""
         st = self.db.state(chal.id)
@@ -761,7 +832,9 @@ class Engine:
         if st["note"]:
             body += ["## Notes from earlier stages", st["note"]]
         body += ["## Last commands", *steps]
-        fd = os.open(chal.dir / "writeup.md", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        path = self.writeup(chal.id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write("\n\n".join(body) + "\n")
 
@@ -858,7 +931,9 @@ class Engine:
     async def set_config(self, cfg: PlayConfig) -> None:
         cfg.validate()
         self.cfg = cfg
-        for name, cap in [("", cfg.limits.concurrency), *((m.name, m.concurrency) for m in cfg.machines)]:
+        self.governor.slots = min(self.governor.slots, cfg.limits.auto_max)
+        here = self.governor.slots if self.meter and cfg.limits.auto else cfg.limits.concurrency
+        for name, cap in [("", here), *((m.name, m.concurrency) for m in cfg.machines)]:
             if h := self.hosts.get(name):       # machines added now are used from the next start
                 h.wanted = cap
                 h.resize()

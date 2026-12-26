@@ -50,6 +50,7 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         self.info = ConnectInfo(self.ctfd.url, token=self.ctfd.token, rules_ok=True)
         self.cfg = PlayConfig()
         self.cfg.options.local_lab = True          # the service has a private address
+        self.cfg.limits.auto = False
         self.cfg.stages = [Stage("claude", "claude-haiku-5-5", "", 6, 0.05)]
         self.sessions = []
         self.enterContext(mock.patch.dict(backends.SESSIONS, claude=self.session))
@@ -106,7 +107,7 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         flags = self.root / "event" / "flags.json"
         self.assertEqual(stat.S_IMODE(flags.stat().st_mode), 0o600)
         self.assertEqual({e["flag"] for e in json.loads(flags.read_text())}, {PLAIN, HIDDEN})
-        self.assertEqual(len(list((self.root / "event").glob("*/*/writeup.md"))), 2)
+        self.assertEqual(len(list((self.root / "event").glob("writeups/*/*.md"))), 2)
         self.assertTrue(all(s.closed for s in self.sessions))
         for kind in ("container", "network"):
             left = await asyncio.create_subprocess_exec(
