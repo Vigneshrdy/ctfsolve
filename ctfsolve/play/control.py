@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -50,6 +51,7 @@ class Controller(Protocol):
     cfg: PlayConfig
     started: float
 
+    def transcripts(self, cid: str) -> list[Path]: ...      # one file per stage, in order; kept between runs
     async def start(self) -> None: ...            # connect, download, then solve; returns after connecting;
     #                                               raises ConnectError with a safe message
     async def stop(self) -> None: ...             # clean shutdown, state stays resumable; also called after a failed start

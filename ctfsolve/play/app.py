@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import hashlib
+import json
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ import secrets
 import signal
 import sys
 import time
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,7 +22,7 @@ from urllib.parse import urlsplit
 from . import backends
 from .box import DockerBox, cleanup, parse_services
 from .bus import Bus, Event
-from .config import ConfigError, Machine, PlayConfig, load
+from .config import ConfigError, Machine, PlayConfig, defaults_path, load
 from .control import ConnectError, ConnectInfo
 from .db import DB
 from .engine import Engine
@@ -62,7 +64,7 @@ def add_parser(sub) -> None:
 
 
 def configure(args) -> PlayConfig:
-    cfg = load(args.config)
+    cfg = load(args.config if args.config.exists() or not args.here else defaults_path())
     for value, section, key in ((args.concurrency, cfg.limits, "concurrency"), (args.budget, cfg.limits, "global_usd"),
                                 (args.category, cfg.filters, "categories"),
                                 (args.only, cfg.filters, "only"), (args.min_points, cfg.filters, "min_points"),
@@ -80,6 +82,22 @@ def event_folder(url: str) -> Path:
     parts = urlsplit(url)
     name = parts.netloc.rpartition("@")[2] + parts.path.rstrip("/")     # several events can share one host
     return Path("runs") / (re.sub(r"[^A-Za-z0-9.-]", "_", name) or "event")
+
+
+def save_login(path: Path, info: ConnectInfo) -> None:
+    values = {"CTF_URL": info.url, "CTF_TOKEN": info.token, "CTF_USERNAME": info.username, "CTF_PASSWORD": info.password,
+              "CTF_RULES_ALLOW_AI": "yes" if info.rules_ok else ""}
+    backends.write_private(path, "".join(f"{k}={json.dumps(v)}\n" for k, v in values.items() if v))
+
+
+def read_login(path: Path) -> dict[str, str]:
+    values = {}
+    for line in path.read_text().splitlines() if path.exists() else []:
+        key, _, value = line.partition("=")
+        with suppress(ValueError):
+            value = json.loads(value) if value.startswith('"') else value.strip()
+        values[key.strip()] = value
+    return values
 
 
 def here(args) -> str:
@@ -101,7 +119,7 @@ def here(args) -> str:
 
 
 def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
-          windows: bool, web: str | None = None, web_public: str = "") -> Engine:
+          windows: bool, web: str | None = None, web_public: str = "", login: Path | None = None) -> Engine:
     root = (out or event_folder(info.url)).resolve()
     bus = Bus()
     platform = CTFPlatform(info.url, token=info.token, username=info.username, password=info.password, bus=bus,
@@ -137,6 +155,8 @@ def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: 
 
     async def start_all() -> None:
         await start()
+        if login:                           # only one that worked
+            save_login(login, info)
         if dash:
             bus.emit("notice", level="info", text=f"dashboard: {await dash.start()} (key: {web_key})")
 
@@ -260,8 +280,14 @@ def main(args) -> int:
     password = os.environ.get("CTF_PASSWORD", "") if args.username else ""
     info = ConnectInfo(url=args.url or "", token="" if args.username else os.environ.get("CTF_TOKEN", ""),
                        username=args.username or "", password=password, rules_ok=args.rules_allow_ai, saved=saved)
+    login = args.out / ".ctfsolve" / ".env" if args.here else None
+    old = read_login(login) if login else {}
+    if old.get("CTF_URL") and info.url in ("", old["CTF_URL"]):     # never send a saved login to another site
+        info.url, info.rules_ok = old["CTF_URL"], info.rules_ok or old.get("CTF_RULES_ALLOW_AI") == "yes"
+        if not info.token and not info.username:
+            info.token, info.username, info.password = (old.get(k, "") for k in ("CTF_TOKEN", "CTF_USERNAME", "CTF_PASSWORD"))
     make = partial(build, out=args.out, config_path=args.config, resume=args.resume or args.here, windows=not args.headless,
-                   web=args.web, web_public=args.web_public)
+                   web=args.web, web_public=args.web_public, login=login)
     if not args.headless:
         from .tui import PlayApp
         PlayApp(lambda i, c: make(i, c), cfg, args.config, info).run()

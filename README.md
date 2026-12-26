@@ -20,7 +20,7 @@ To have the command everywhere: `ln -s "$PWD/.venv/bin/ctfsolve" ~/.local/bin/ct
 Then, per event:
 
 ```bash
-mkdir my-ctf && cd my-ctf && ctfsolve                     # this folder is the event; run it here again to continue
+mkdir my-ctf && cd my-ctf && ctfsolve                     # this folder is the event; run it here again to continue (the login is kept in .ctfsolve/.env)
 .venv/bin/ctfsolve play                                   # asks for the URL and a login, then needs nothing more
 .venv/bin/ctfsolve play --resume --out runs/<event>       # continue after a quit or a crash
 CTF_TOKEN=... .venv/bin/ctfsolve play https://ctf.example --rules-allow-ai --headless --until-done
@@ -30,7 +30,7 @@ Results are in `runs/<event>/`: `flags.json`, and `<category>/<challenge>/writeu
 output and the transcripts are in `runs/<event>/.ctfsolve/` (private to you; it holds candidate flags).
 
 **How a challenge is solved.** A script without a model looks through the files first. Then one model session at a time works
-in the challenge's own container: Haiku, Sonnet, Opus by default. Each stage has a turn, dollar and context cap, and hands a
+in the challenge's own container: Haiku, Sonnet, Opus by default. Each stage has a turn and context cap (and a dollar cap if you set one), and hands a
 short note to the next. Stage 3 starts only when no challenge is left in stages 1 and 2. A challenge that fails every stage
 is parked; `r` tries it again.
 
@@ -43,10 +43,16 @@ platform or other challenges. `--local-lab` permits services with private addres
 
 **Look.** The interface is animated (about a fifth of one CPU core). `TEXTUAL_ANIMATIONS=none` turns all motion off.
 
-**Keys.** `p` pause, `s` skip, `r` retry, `x` race a second model, `h` hint, `f` submit a flag, `o` open the files, `w` live
-window of the solver, `l` log, `c` settings (saved to `config.toml`), `q` quit.
+**Views.** `1` everything, `2` solvers, `3` challenges, `4` logs. Drag the line between two sections to resize them,
+double-click it to undo. The event folder remembers both.
 
-**Limits.** `--concurrency` (6), `--budget` (25 list-price dollars), `--category`, `--only ID`, `--min-points`,
+**Models.** `c` changes them during a run; sessions that are already working keep theirs. "Save, also for new events" makes
+them the default (`~/.config/ctfsolve/config.toml`).
+
+**Keys.** `p` pause, `s` skip, `r` retry, `x` race a second model, `h` hint, `f` submit a flag, `o` open the files, `w` live
+window of the solver, `l`, Enter or a click: everything done on that challenge (`w` there: its writeup), `c` settings (saved to `config.toml`), `q` quit.
+
+**Limits.** `--concurrency` (6), `--budget` (list-price dollars, no limit by default), `--category`, `--only ID`, `--min-points`,
 `--max-points`, `--stages`. Dollar figures are list prices for comparison; on a subscription nothing is billed per token.
 
 **Phone dashboard.** `--web <tailnet-ip>:7800`. The key is in `runs/<event>/.ctfsolve/web.key`. It shows progress and allows

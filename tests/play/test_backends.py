@@ -121,7 +121,9 @@ class ClaudeTest(SessionBase):
             return argv[argv.index(flag) + 1]
         self.assertEqual((value("--tools"), value("--setting-sources")), ("", ""))
         self.assertEqual(value("--allowedTools"), "mcp__ctf__*")
-        self.assertEqual((value("--effort"), value("--max-turns"), value("--max-budget-usd")), ("medium", "18", "0.05"))
+        self.assertEqual((value("--effort"), value("--max-turns")), ("medium", "18"))
+        self.assertNotIn("--max-budget-usd", argv, "no limit unless one is set")
+        self.assertIn("--max-budget-usd", ClaudeSession(Stage(budget_usd=1), "", "").argv())
         self.assertIn("--strict-mcp-config", argv)
         self.assertNotIn("secret-path", " ".join(argv), "arguments are visible to other local users")
         self.assertEqual(call["cwd"], [])

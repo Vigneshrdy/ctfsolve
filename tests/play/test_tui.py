@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from textual.widgets import Button, Checkbox, Collapsible, DataTable, Input, Select, Static
+from textual.widgets import Button, Checkbox, Collapsible, DataTable, Input, Markdown, Select, Static
 
 from ctfsolve.play import config, tui
 from ctfsolve.play.bus import Bus, Event
@@ -41,6 +41,9 @@ class Fake:
 
     def paused(self):
         return self.is_paused
+
+    def transcripts(self, cid):
+        return []
 
     async def pause(self, on):
         self.is_paused = on
@@ -451,6 +454,100 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(board.tokens, 250)
                 self.assertEqual((board.tokens, board.rows["c0"].tokens, board.cost), (250, 250, 12.5))
 
+    async def test_a_card_opens_the_log_of_that_challenge_only(self):
+        logs = {}
+        for cid in ("c0", "c1"):
+            logs[cid] = self.dir / f"{cid}-s1.log"
+            logs[cid].write_text(f"$ command of {cid}\n")
+        app = self.app()
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            fake = self.fakes[-1]
+            fake.transcripts = lambda cid: [logs[cid]] if cid in logs else []
+            fake.db.set("c1", status=Status.SOLVING, stage=1)
+            fake.bus.emit("chal", "c1", status="solving", stage=1, backend="claude", model="m")
+            await self.until(pilot, lambda: "c1" in app.screen.lane_widgets)
+            await pilot.pause(0.1)
+            await pilot.click(app.screen.lane_widgets["c1"])
+
+            def text():
+                return "\n".join(s.text for s in app.screen.query_one("#only-log").lines)
+            await self.until(pilot, lambda: isinstance(app.screen, tui.LogScreen) and "command of c1" in text())
+            with open(logs["c1"], "a") as f:
+                f.write("found it\nhalf a li")
+            await self.until(pilot, lambda: "found it" in text())
+            self.assertNotIn("half", text())
+            self.assertNotIn("c0", text())
+            await pilot.press("q")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, tui.Dashboard)
+            app.screen.select_challenge("c2")
+            await pilot.press("enter")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.LogScreen) and "No model" in text())
+
+    async def test_writeup_next_to_the_log(self):
+        items = chals()
+        items[0].dir = self.dir / "c"
+        items[0].dir.mkdir()
+        app = self.app(items=items)
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            app.screen.open_log("c0")
+            await pilot.pause()
+            page, log = app.screen.query_one("#only-writeup"), app.screen.query_one("#only-log")
+            await pilot.press("w")
+            self.assertEqual((page.display, log.display), (False, True), "nothing written yet")
+            (items[0].dir / "writeup.md").write_text("# How\n\n[x](https://evil.example)\n")
+            await pilot.press("w")
+            await self.until(pilot, lambda: page.display and not log.display)
+            self.assertIn("How", app.screen.query_one(Markdown).source)
+            await pilot.press("w")
+            await self.until(pilot, lambda: log.display and not page.display)
+
+    def test_models_to_choose_from(self):
+        cfg = config.PlayConfig(prices={"my-model": [1, 1, 1, 1]})
+        claude, codex, other = ([v for _, v in tui.model_options(b, cfg)] for b in ("claude", "codex", "opencode"))
+        self.assertTrue(all(m.startswith("claude-") for m in claude) and "claude-opus-5-6" in claude)
+        self.assertTrue({"gpt-6-luna", "my-model"} <= set(codex) and not set(codex) & set(claude))
+        self.assertIn("openai/gpt-6-luna", other)
+        self.assertEqual(tui.model_options("codex", cfg, "gpt-6-luna")[0][0], "gpt-6-luna")
+
+    async def test_views_and_dragged_borders_are_kept(self):
+        app = self.app()
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            board, fake = app.screen, self.fakes[-1]
+            fake.db.set("c1", status=Status.SOLVING, stage=1)
+            fake.bus.emit("chal", "c1", status="solving", stage=1, backend="claude", model="m")
+            await self.until(pilot, lambda: "c1" in board.lane_widgets)
+
+            def shown():
+                return {s for s in ("lanes", "table", "side", "bottom") if board.query_one(f"#{s}").region.area}
+            for key, want in (("2", {"lanes", "bottom"}), ("3", {"table", "bottom"}), ("4", {"table", "side"}),
+                              ("1", {"lanes", "table", "side", "bottom"})):
+                await pilot.press(key)
+                await self.until(pilot, lambda: shown() == want)
+            for name, part, rule, dx, dy in (("side", "side", "width", -9, 0), ("bottom", "bottom", "height", 0, -4),
+                                             ("lanes", "lanes", "height", 0, 3)):
+                box, line = board.query_one(f"#{part}"), board.query_one(f"#split-{name}")
+                before = getattr(box.region, rule)
+                x, y = line.region.x + line.region.width // 2, line.region.y + line.region.height // 2
+                await pilot.mouse_down(offset=(x, y))
+                await pilot.hover(offset=(x + dx, y + dy))
+                await pilot.mouse_up(offset=(x + dx, y + dy))
+                await self.until(pilot, lambda: getattr(box.region, rule) == before + abs(dx + dy))
+            await pilot.press("3")
+            await pilot.pause()
+            self.assertEqual(fake.db.get("layout")["view"], 3)
+            self.assertEqual(len(fake.db.get("layout")["sizes"]), 3)
+            await pilot.press("1")
+            board.drag("split-side", -500, 0)
+            await self.until(pilot, lambda: board.query_one("#table").region.width >= 38)
+            board.drag("split-side", None, None)
+            self.assertNotIn("1:split-side", board.sizes)
+            await pilot.resize_terminal(*SMALL)
+            await self.until(pilot, lambda: shown() == {"table", "bottom"})
+
     async def test_small_screen_switches_between_table_and_log(self):
         app = self.app()
         async with app.run_test(size=SMALL) as pilot:
@@ -489,7 +586,9 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(panel.border_title, "Stage 3")
                     panel.query_one(".backend", Select).value = "codex"
                     panel.query_one(".effort", Select).value = "high"
-                    for name, value in (("model", "gpt-6.2-sol"), ("max_turns", "7"), ("budget_usd", "1.5"),
+                    await self.until(pilot, lambda: panel.query_one(".model", Select).value.startswith("gpt-"))
+                    panel.query_one(".model", Select).value = "gpt-6.2-sol"
+                    for name, value in (("max_turns", "7"), ("budget_usd", "1.5"),
                                         ("max_context", "90000"), ("retries", "2")):
                         panel.query_one(f".{name}", Input).value = value
                     for name, value in (("categories", "web, pwn"), ("min_points", "50"), ("max_points", "400"),
@@ -546,8 +645,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             for selector, value, expected in (("#concurrency", "99", "1..64"), ("#concurrency", "x", "whole number"),
                                               ("#global_usd", "nan", "0 or more"), ("#accent", "[red]", "#7dd3fc"),
-                                              (".max_context", "100000", "Haiku"), (".max_turns", "0", "positive"),
-                                              (".model", " ", "enter a model")):
+                                              (".max_context", "100000", "Haiku"), (".max_turns", "0", "positive")):
                 box = app.screen.query(selector).first(Input)
                 old, box.value = box.value, value
                 await pilot.press("ctrl+s")

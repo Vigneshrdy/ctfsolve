@@ -491,6 +491,15 @@ class LimitsTest(Base):
         await self.finish(e)
         self.assertEqual(sum(r["turns"] for r in e.db.usage("1")), 3)
 
+    async def test_without_a_dollar_limit_only_the_turns_count(self):
+        cfg = self.config()
+        cfg.stages = [Stage("claude", HAIKU, "", 5)]
+        costly = Turn(Usage(0, 0, 0, 100_000), HAIKU, "", "tool_use")
+        e = self.engine(FakePlatform([chal("1")], {}), {HAIKU: [costly] * 12}, cfg)
+        await self.finish(e)
+        self.assertGreaterEqual(sum(r["turns"] for r in e.db.usage("1")), 5)
+        self.assertEqual([(s.budget_usd, PlayConfig().limits.global_usd) for s in PlayConfig().stages], [(0, 0)] * 3)
+
     async def test_repeated_unproven_flags_end_the_stage(self):
         cfg = self.config()
         cfg.stages = cfg.stages[:1]

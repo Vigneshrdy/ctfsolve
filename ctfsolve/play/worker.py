@@ -364,7 +364,7 @@ class StageRun:
         left = max(0.0, self.stage.budget_usd - self.cost)
         self.unreported = on
         self.db.reserve(self.ref, left if on else 0)
-        return left > 0
+        return left > 0 or not self.stage.budget_usd
 
     async def _talk(self, first_message: str) -> StageResult:
         self.session.sending = self._may_send
@@ -464,7 +464,7 @@ class StageRun:
         s = self.stage
         if self.turns >= s.max_turns:
             self.tools.end(f"turn cap {s.max_turns}")
-        elif self.cost >= s.budget_usd * 0.9:       # leave room for the handoff note
+        elif s.budget_usd and self.cost >= s.budget_usd * 0.9:       # leave room for the handoff note
             self.tools.end(f"budget cap ${s.budget_usd:.2f}")
         elif context >= s.max_context:
             self.tools.end(f"context cap {s.max_context}")

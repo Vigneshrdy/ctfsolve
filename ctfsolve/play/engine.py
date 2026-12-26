@@ -354,6 +354,10 @@ class Engine:
             self.placed[cid] = name
         self.db.put("placed", self.placed)
 
+    def transcripts(self, cid: str) -> list[Path]:
+        stages = range(len(self.cfg.stages) + 1)
+        return [p for i in stages if (p := self.state / "live" / f"{folder(cid)}-s{i}.log").exists()]
+
     # scheduling -------------------------------------------------------------------
     def spent(self) -> tuple[int, float]:
         rows = self.db.usage()

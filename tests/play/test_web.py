@@ -323,7 +323,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         bus.emit("notice", level="warn", text="rate limited")
         d = (await self.call("GET", "/api/state?chal=c1")).json()
         self.assertEqual(d["head"], {"event": "play.example.com", "score": "150", "rank": "4", "solved": 1, "total": 3,
-                                     "tokens": 200, "cost": 1.0, "budget": 25.0, "token_budget": 0, "paused": False,
+                                     "tokens": 200, "cost": 1.0, "budget": 0.0, "token_budget": 0, "paused": False,
                                      "download": ""})
         rows = {r["id"]: r for r in d["rows"]}
         self.assertEqual(len(rows), 3)

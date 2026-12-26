@@ -169,8 +169,9 @@ class ClaudeSession:
                 "--include-partial-messages", "--tools", "", "--strict-mcp-config", "--mcp-config", str(mcp),
                 "--allowedTools", "mcp__ctf__*", "--permission-mode", "dontAsk", "--setting-sources", "",
                 "--disable-slash-commands", "--no-session-persistence", "--system-prompt-file", str(system),
-                "--model", self.stage.model, "--max-turns", str(self.stage.max_turns + self.GRACE_TURNS),
-                "--max-budget-usd", str(self.stage.budget_usd)]
+                "--model", self.stage.model, "--max-turns", str(self.stage.max_turns + self.GRACE_TURNS)]
+        if self.stage.budget_usd:
+            argv += ["--max-budget-usd", str(self.stage.budget_usd)]
         return argv + (["--effort", self.stage.effort] if self.stage.effort else [])
 
     async def start(self, message: str) -> None:

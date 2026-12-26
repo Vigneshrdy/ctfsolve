@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tomllib
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,7 +27,7 @@ class Stage:
     model: str = "claude-haiku-5-5"
     effort: str = ""               # empty = the model's default
     max_turns: int = 15
-    budget_usd: float = 0.05
+    budget_usd: float = 0.0        # list-price equivalent; 0 = no limit
     max_context: int = 80_000      # end the stage when one prompt reaches this many tokens
     retries: int = 0               # extra attempts of this stage before escalating
 
@@ -35,7 +35,7 @@ class Stage:
 @dataclass
 class Limits:
     concurrency: int = 6
-    global_usd: float = 25.0       # list-price equivalent; 0 = no limit
+    global_usd: float = 0.0       # list-price equivalent; 0 = no limit
     global_tokens: int = 0         # 0 = no limit
     output_chars: int = 3000
     run_timeout: int = 60
@@ -96,9 +96,9 @@ class Machine:
 
 
 def _stages() -> list[Stage]:
-    return [Stage("claude", "claude-haiku-5-5", "", 15, 0.05),
-            Stage("claude", "claude-sonnet-5-6", "medium", 25, 0.50, 150_000),
-            Stage("claude", "claude-opus-5-6", "high", 40, 2.00, 150_000)]
+    return [Stage("claude", "claude-haiku-5-5", "", 15),
+            Stage("claude", "claude-sonnet-5-6", "medium", 25, max_context=150_000),
+            Stage("claude", "claude-opus-5-6", "high", 40, max_context=150_000)]
 
 
 @dataclass
@@ -120,7 +120,7 @@ class PlayConfig:
                 raise ConfigError(f"stage {i}: backend must be one of {BACKENDS}")
             if s.effort not in EFFORTS:
                 raise ConfigError(f"stage {i}: effort must be one of {EFFORTS}")
-            if s.max_turns < 1 or s.budget_usd <= 0 or s.max_context < 5_000 or s.retries < 0:
+            if s.max_turns < 1 or s.budget_usd < 0 or s.max_context < 5_000 or s.retries < 0:
                 raise ConfigError(f"stage {i}: caps must be positive")
             if price(s.model, self.prices) is None:
                 raise ConfigError(f"stage {i}: no price known for {s.model!r}, so its budget could not be enforced; "
@@ -196,6 +196,16 @@ def dumps(cfg: PlayConfig) -> str:
     if cfg.prices:
         parts.append("\n".join(["[prices]", *(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in cfg.prices.items()), ""]))
     return "\n".join(parts)
+
+
+def defaults_path() -> Path:
+    """Settings for new event folders."""
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ctfsolve" / "config.toml"
+
+
+def save_defaults(cfg: PlayConfig) -> None:
+    defaults_path().parent.mkdir(parents=True, exist_ok=True)
+    save(replace(cfg, filters=Filters()), defaults_path())      # categories and points belong to one event
 
 
 def save(cfg: PlayConfig, path: Path) -> None:

@@ -35,7 +35,7 @@ Rules that hold everywhere:
 - **Caps** are enforced by the tools, not by the model: once one is reached they return a request for the handoff note.
   What a stage has spent survives a restart.
 - **Budget.** Costs are computed from reported tokens and list prices (`prices.py`). A session that ended without reporting is
-  counted with the rest of its stage budget and shown separately. Before every model request that a session starts (first message,
+  counted with the rest of its stage budget, if it has one, and shown separately. There is no dollar limit by default. Before every model request that a session starts (first message,
   nudge, waiting hint) the pause, the budget and the usage limit are checked again; a tool reply also waits for a pause and
   asks for the handoff note once the budget is used up. The global budget is a threshold for starting
   requests, not a hard ceiling: what each running session has already asked for, and its note, still gets spent.

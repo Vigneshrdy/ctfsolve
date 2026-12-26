@@ -74,7 +74,8 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         return session
 
     def build(self, info, cfg):
-        self.engine = app.build(info, cfg, out=self.root / "event", config_path=None, resume=False, windows=False)
+        self.engine = app.build(info, cfg, out=self.root / "event", config_path=None, resume=False, windows=False,
+                                login=self.root / "login")
         return self.engine
 
     def check(self, db):
@@ -91,6 +92,7 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         engine = self.build(self.info, self.cfg)
         await engine.start()
         try:
+            self.assertEqual(app.read_login(self.root / "login")["CTF_URL"], self.info.url)
             await asyncio.wait_for(engine.idle.wait(), 60)
             self.check(engine.db)
         finally:

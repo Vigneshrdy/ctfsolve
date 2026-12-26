@@ -34,12 +34,13 @@ from textual.css.scalar import ScalarOffset
 from textual.containers import Center, Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
-from textual.widgets import Button, Checkbox, Collapsible, DataTable, Footer, Input, Label, RichLog, Select, Static
+from textual.widgets import Button, Checkbox, Collapsible, DataTable, Footer, Input, Label, Markdown, RichLog, Select, Static
 
 from . import config, tui_art
 from .bus import Event
 from .config import ConfigError, Machine, PlayConfig, Stage
 from .control import ConnectError, ConnectInfo, Controller
+from .prices import PRICES
 from .types import Status
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ BATCH = 1000             # events handled per queue in one redraw
 HOME = ScalarOffset.from_offset((0, 0))      # where every slide ends
 LOG_LINES = 300          # per challenge
 FEED_LINES = 200
+TRANSCRIPT = 1 << 20     # bytes of a stage's transcript shown at most when its log is opened
 TRACE_LEN = 32           # per-solver activity trace ring buffer
 MAX_LANES = 16           # cap mounted SolverLane widgets to bound DOM cost
 FLASH = 2.5              # seconds a solved row stays highlighted
@@ -354,6 +356,14 @@ class Ask(ModalScreen[str | None]):
 
 # settings ----------------------------------------------------------------------------
 
+def model_options(backend: str, cfg: PlayConfig, current: str = "") -> list[tuple[str, str]]:
+    """Every model with a known price; add others under [prices] in config.toml."""
+    known = [m for m in {**PRICES, **cfg.prices} if m.startswith("claude-") == (backend == "claude")]
+    if backend == "opencode":
+        known = [m if "/" in m else f"openai/{m}" for m in known]
+    return [(m, m) for m in dict.fromkeys(filter(None, (current, *known)))]
+
+
 class StagePanel(Vertical):
     def __init__(self, stage: Stage) -> None:
         super().__init__(classes="section stage")
@@ -364,7 +374,8 @@ class StagePanel(Vertical):
         with Horizontal(classes="fields"):
             yield Select([(b, b) for b in config.BACKENDS], value=s.backend, allow_blank=False,
                          compact=True, classes="backend")
-            yield Input(s.model, placeholder="model", compact=True, classes="model")
+            yield Select(model_options(s.backend, self.app.cfg, s.model), value=s.model, allow_blank=False,
+                         compact=True, classes="model")
             yield Label("effort")
             yield Select([(e or "default", e) for e in config.EFFORTS], value=s.effort, allow_blank=False,
                          compact=True, classes="effort")
@@ -375,14 +386,20 @@ class StagePanel(Vertical):
                 yield Input(str(getattr(s, name)), compact=True, classes=name)
             yield Button("Remove", compact=True, classes="remove")
 
+    @on(Select.Changed, ".backend")
+    def backend_chosen(self, event: Select.Changed) -> None:
+        s, box = self.stage, self.query_one(".model", Select)
+        options = model_options(event.value, self.app.cfg, s.model if event.value == s.backend else "")
+        if (box.value, box.value) not in options:
+            box.set_options(options)
+            box.value = options[0][1]
+
     def read(self) -> Stage:
         where = self.border_title
         text = {n: self.query_one(f".{n}", Input).value for n in
-                ("model", "max_turns", "budget_usd", "max_context", "retries")}
-        if not text["model"].strip():
-            raise ConfigError(f"{where}: enter a model")
+                ("max_turns", "budget_usd", "max_context", "retries")}
         return Stage(
-            self.query_one(".backend", Select).value, text["model"].strip(),
+            self.query_one(".backend", Select).value, self.query_one(".model", Select).value,
             self.query_one(".effort", Select).value,
             number(text["max_turns"], f"{where} turns"),
             number(text["budget_usd"], f"{where} USD", float),
@@ -459,6 +476,7 @@ class SettingsScreen(Screen[bool]):
                           Label("like #7dd3fc", classes="note"))
         with Horizontal(classes="bar"):
             yield Button("Save", variant="primary", id="save", compact=True)
+            yield Button("Save, also for new events", id="default", compact=True)
             yield Button("Cancel", id="cancel", compact=True)
             yield Static("", id="error", markup=False)
         yield Footer(show_command_palette=False)
@@ -526,9 +544,19 @@ class SettingsScreen(Screen[bool]):
         return cfg.validate()
 
     @on(Button.Pressed, "#save")
-    async def action_save(self) -> None:
+    async def save_pressed(self) -> None:
+        await self.action_save()
+
+    @on(Button.Pressed, "#default")
+    async def default_pressed(self) -> None:
+        await self.action_save(default=True)
+
+    async def action_save(self, default: bool = False) -> None:
         try:
-            await self.app.apply_config(self.read())
+            cfg = self.read()
+            if default:
+                config.save_defaults(cfg)
+            await self.app.apply_config(cfg)
         except (ConfigError, OSError) as e:
             self.query_one("#error", Static).update(clean(e))
         except Exception as e:
@@ -590,6 +618,93 @@ class SolverLane(Static):
     def on_click(self) -> None:
         if isinstance(self.screen, Dashboard):
             self.screen.select_challenge(self.cid)
+            self.screen.open_log(self.cid)
+
+
+class LogScreen(Screen):
+    """Everything the models did on one challenge, also in earlier runs, and nothing else."""
+    BINDINGS = [Binding("escape,q,l", "app.pop_screen", "Back", key_display="esc"),
+                Binding("w", "writeup", "Log/writeup")]
+
+    def __init__(self, cid: str, title: Text, writeup: Path | None = None) -> None:
+        super().__init__()
+        self.cid, self.head, self.writeup = cid, title, writeup
+        self.read: dict[Path, int] = {}
+        self.last: Path | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(self.head, id="only-head")
+        yield RichLog(id="only-log", max_lines=20_000, min_width=10, wrap=True)
+        with VerticalScroll(id="only-writeup"):
+            yield Markdown(open_links=False)        # it quotes the challenge, which is not to be trusted
+        yield Footer(show_command_palette=False, compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#only-log").focus()
+        self.poll()
+        if not self.read:
+            self.query_one("#only-log", RichLog).write(Text("No model has worked on this challenge yet.", style=DIM))
+        self.set_interval(0.5, self.poll)
+
+    async def action_writeup(self) -> None:
+        log_, page = self.query_one("#only-log"), self.query_one("#only-writeup")
+        if not page.display:
+            try:
+                text = self.writeup.read_text(errors="replace")
+            except (AttributeError, OSError):
+                return self.app.notify("No writeup yet. It is written when the challenge is solved.", severity="warning")
+            await page.query_one(Markdown).update("\n".join(clean(line) for line in text.splitlines()))
+        page.display, log_.display = not page.display, page.display
+        (page if page.display else log_).focus()
+
+    def poll(self) -> None:
+        box = self.query_one("#only-log", RichLog)
+        end = not self.read or box.is_vertical_scroll_end      # do not pull the reader away from older lines
+        for path in self.app.controller.transcripts(self.cid):
+            if not self.read:
+                box.clear()
+            try:
+                with open(path, "rb") as f:
+                    at = f.seek(self.read.get(path, max(0, path.stat().st_size - TRANSCRIPT)))
+                    data = f.read(TRANSCRIPT)
+            except OSError:
+                continue
+            data = data[:data.rfind(b"\n") + 1]       # a line still being written comes next time
+            self.read[path] = at + len(data)
+            if data and path != self.last:
+                self.last = path
+                box.write(Text(f"── stage {path.stem.rpartition('-s')[2]} ──", style=f"bold {DIM}"), scroll_end=end)
+            for line in data.decode(errors="replace").splitlines():
+                style = self.app.accent if line.startswith("$ ") else DIM if line.startswith(("[exit ", "== ")) else ""
+                box.write(Text(clean(line), style=style), scroll_end=end)
+
+
+class Splitter(Static):
+    """The border between two sections. Drag it to resize them, double-click it to undo that."""
+    can_focus = False
+
+    def __init__(self, id: str, column: bool = False) -> None:
+        super().__init__("", id=id, classes="-column" if column else "")
+        self.dragging = False
+
+    def on_mouse_down(self) -> None:
+        self.dragging = True
+        self.capture_mouse()
+
+    def on_mouse_move(self, event) -> None:
+        if self.dragging:
+            self.screen.drag(self.id, int(event.screen_x), int(event.screen_y))
+
+    def on_mouse_up(self) -> None:
+        if self.dragging:
+            self.dragging = False
+            self.release_mouse()
+            self.screen.keep_layout()
+
+    def on_click(self, event) -> None:
+        if event.chain == 2:
+            self.screen.drag(self.id, None, None)
+            self.screen.keep_layout()
 
 
 class Dashboard(Screen):
@@ -600,7 +715,10 @@ class Dashboard(Screen):
         Binding("o", "open", "Open"), Binding("w", "window", "Win"), Binding("l", "detail", "Log"),
         Binding("c", "settings", "Conf"), Binding("q", "app.quit", "Quit"),
         Binding("escape", "detail(False)", show=False),
+        Binding("1", "view(1)", "View", key_display="1-4"),
+        *(Binding(str(n), f"view({n})", show=False) for n in (2, 3, 4)),
     ]
+    VIEWS = {1: "everything", 2: "solvers", 3: "challenges", 4: "logs"}
     COLUMNS = ("Status", "Category", "Name", "Pts", "Stage/model", "Turns", "Tokens", "Action")
     NARROW_LABELS = ("Status", "Cat", "Name", "Pts", "Stage", "T", "Tok", "Action")
 
@@ -628,6 +746,8 @@ class Dashboard(Screen):
         self.lane_painted: dict[str, tuple] = {}
         self.exiting_lanes: dict[str, tuple[Status, float, float, int, str]] = {}  # cid -> (status, start, until, pts, model)
         self.lane_cols = 0
+        self.view = 1
+        self.sizes: dict[str, int] = {}         # "<view>:<splitter>" -> cells, only where the operator dragged
         self.phase = 0.0
         self.anim_frame = 0
         self.celebration: tuple[str, int, str, float, float] | None = None
@@ -649,8 +769,10 @@ class Dashboard(Screen):
             yield Static(id="lanes-head")
             with VerticalScroll(id="lanes-scroll"):
                 yield Container(id="lanes-grid", classes="-cols-3")
+        yield Splitter("split-lanes")
         with Horizontal(id="main"):
             yield DataTable(id="table", cursor_type="row", cell_padding=0, zebra_stripes=False)
+            yield Splitter("split-side", column=True)
             with Vertical(id="side"):
                 with Vertical(id="rate-box"):
                     yield Static(id="rate-head")
@@ -659,6 +781,7 @@ class Dashboard(Screen):
                     yield Static(id="notes")
                 yield Static(id="log-head")
                 yield RichLog(id="log", max_lines=LOG_LINES * 4, min_width=10, wrap=True)
+        yield Splitter("split-bottom")
         with Horizontal(id="bottom"):
             with Vertical(id="feed-wrap"):
                 yield Static(id="feed-bar")
@@ -671,6 +794,9 @@ class Dashboard(Screen):
 
     def on_mount(self) -> None:
         self.query_one("#table").focus()
+        saved = self.ctl.db.get("layout", {})
+        self.sizes = dict(saved.get("sizes", {}))
+        self.show_view(saved.get("view", 1))
         if self.animated:
             for sel in ("#head", "#main"):
                 w = self.query_one(sel)
@@ -690,7 +816,53 @@ class Dashboard(Screen):
                 w = self.query_one(sel)
                 w.styles.offset = (0, 0)
                 w.styles.opacity = 1.0
+        self.call_after_refresh(self.place)
         self.call_after_refresh(self.tick)
+
+    # layout -----------------------------------------------------------------------------
+
+    def show_view(self, n: int) -> None:
+        self.view = n if n in self.VIEWS else 1
+        for i in self.VIEWS:
+            self.set_class(i == self.view, f"-view-{i}")
+        self.place()
+        self.call_after_refresh(self.tick)
+
+    def action_view(self, n: int) -> None:
+        if n == 2 and self.has_class("-narrow"):
+            return self.tell("The solver view needs a window of 110 columns", "warning")
+        self.show_view(n)
+        if n != 2:
+            self.query_one("#table").focus()
+        self.keep_layout()
+
+    def keep_layout(self) -> None:
+        self.ctl.db.put("layout", {"view": self.view, "sizes": self.sizes})
+
+    def drag(self, splitter: str, x: int | None, y: int | None) -> None:
+        """Move a border to this place on the screen, or back to where it belongs."""
+        key = f"{self.view}:{splitter}"
+        if x is None:
+            self.sizes.pop(key, None)
+        elif splitter == "split-lanes":
+            self.sizes[key] = y - self.query_one("#lanes").region.y
+        elif splitter == "split-side":
+            self.sizes[key] = self.query_one("#main").region.right - x - 1
+        else:
+            self.sizes[key] = self.query_one("#bottom").region.bottom - y - 1
+        self.place()
+
+    def place(self) -> None:
+        """Apply the dragged sizes of this view, within what the window has room for."""
+        width, height = self.app.size.width, self.app.size.height
+        most = {"split-lanes": height - 18, "split-side": width - 40, "split-bottom": height - 18}
+        for splitter, (selector, rule, least) in {"split-lanes": ("#lanes", "height", 3), "split-side": ("#side", "width", 24),
+                                                  "split-bottom": ("#bottom", "height", 3)}.items():
+            size = self.sizes.get(key := f"{self.view}:{splitter}")
+            if size is not None:
+                size = self.sizes[key] = max(least, min(size, max(least, most[splitter])))
+            unused = self.has_class("-narrow") or splitter == "split-lanes" and not self.lane_widgets
+            setattr(self.query_one(selector).styles, rule, None if unused else size)
 
     def on_screen_resume(self) -> None:
         if self.is_mounted:
@@ -972,6 +1144,8 @@ class Dashboard(Screen):
             for c in (1, 2, 3, 4):
                 grid.set_class(c == cols, f"-cols-{c}")
             self.lane_cols = cols
+        if lanes.has_class("-empty") != (n == 0):
+            self.call_after_refresh(self.place)
         lanes.set_class(n == 0, "-empty")
         lanes.set_class(1 <= n <= 3, "-one-row")
         lanes.set_class(4 <= n <= 6, "-two-rows")
@@ -996,7 +1170,7 @@ class Dashboard(Screen):
             head.append(f"{dot} {live_cnt} live", style=f"bold {accent}")
             if overflow:
                 head.append(f"  +{overflow} more", style=WARN)
-            head.append("   (click a card to inspect)", style=DIM)
+            head.append("   (click a card for its log)", style=DIM)
         self.paint("#lanes-head", head)
 
     def draw_lanes(self, now: float) -> None:
@@ -1122,6 +1296,7 @@ class Dashboard(Screen):
             table.move_cursor(row=table.get_row_index(cid))
         except Exception:
             return
+        table.focus()
         self.draw_side()
         self.draw_lanes(time.time())
 
@@ -1710,8 +1885,21 @@ class Dashboard(Screen):
         if failed:
             self.tell(f"Could not open it here. In another terminal run: {shlex.join(argv)}", "warning")
 
+    def open_log(self, cid: str) -> None:
+        r = self.rows[cid]
+        chal = self.ctl.db.chal(cid)
+        writeup = chal.dir / "writeup.md" if chal and chal.dir else None
+        title = Text.assemble((r.name, "bold"), (f"  {r.category}, {r.points} points", DIM))
+        if writeup and writeup.exists():
+            title.append("   w: writeup", style=GOOD)
+        self.app.push_screen(LogScreen(cid, title, writeup))
+
     def action_detail(self, on_: bool | None = None) -> None:
-        """Small screens show either the table or the inspector."""
+        """Small screens show either the table or the inspector; large ones have both, so open the full log."""
+        if on_ is None and not self.has_class("-narrow"):
+            if cid := self.current():
+                self.open_log(cid)
+            return
         show = not self.has_class("-detail") if on_ is None else on_
         self.set_class(show, "-detail")
         if self.has_class("-narrow"):
@@ -1726,8 +1914,7 @@ class Dashboard(Screen):
 
     @on(DataTable.RowSelected)
     def row_chosen(self) -> None:
-        if self.has_class("-narrow"):
-            self.action_detail(True)
+        self.action_detail(True if self.has_class("-narrow") else None)
 
     @on(DataTable.RowHighlighted)
     def row_changed(self) -> None:
@@ -1817,19 +2004,19 @@ class PlayApp(App):
     }
 
     /* Hero active solver lanes (wide only) */
-    #lanes {
-        background: $background;
-        border-bottom: solid $foreground 14%;
-    }
+    #lanes { background: $background; }
+    Splitter { height: 1; color: $foreground 16%; hatch: "─" $foreground 16%; }
+    Splitter.-column { width: 1; height: 100%; hatch: "│" $foreground 16%; }
+    Splitter:hover { hatch: "━" $accent; }
+    Splitter.-column:hover { hatch: "┃" $accent; }
+    .-narrow Splitter { display: none; }
     .-narrow #lanes { display: none; }
-    #lanes.-empty { height: 2; }
+    #lanes.-empty { height: 1; }
+    #lanes-scroll { height: 1fr; }
     #lanes.-empty #lanes-scroll { display: none; }
-    #lanes.-one-row { height: 6; }
-    #lanes.-one-row #lanes-scroll { height: 4; }
-    #lanes.-two-rows { height: 11; }
-    #lanes.-two-rows #lanes-scroll { height: 9; }
-    #lanes.-many-rows { height: 16; }
-    #lanes.-many-rows #lanes-scroll { height: 14; }
+    #lanes.-one-row { height: 5; }
+    #lanes.-two-rows { height: 10; }
+    #lanes.-many-rows { height: 15; }
     #lanes-head { height: 1; padding: 0 2; }
     #lanes-scroll { scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; }
     #lanes-grid {
@@ -1889,10 +2076,8 @@ class PlayApp(App):
         width: 38%;
         height: 100%;
         background: $surface;
-        border-left: solid $foreground 16%;
         padding: 0;
     }
-    #side:focus-within { border-left: solid $accent 75%; }
     #rate-box {
         height: 6;
         padding: 0 1;
@@ -1912,13 +2097,12 @@ class PlayApp(App):
     #notes { height: auto; }
     #log-head { height: 1; padding: 0 1; background: $panel 55%; }
     RichLog { background: $background; scrollbar-size-vertical: 1; }
+    #only-head { height: 1; padding: 0 1; background: $panel; }
+    #only-writeup { height: 1fr; display: none; background: $surface; padding: 0 1; }
+    #only-log { height: 1fr; background: $surface; padding: 0 1; }
     #log { height: 1fr; background: $surface; padding: 0 1; }
 
-    #bottom {
-        height: 6;
-        background: $surface;
-        border-top: solid $foreground 16%;
-    }
+    #bottom { height: 5; background: $surface; }
     #feed-wrap { width: 1fr; height: 100%; }
     #feed-bar { height: 1; padding: 0 2; background: $panel 55%; }
     #feed { height: 1fr; background: $surface; padding: 0 2; }
@@ -1931,12 +2115,20 @@ class PlayApp(App):
     }
     #rate-mini-head, #spark-mini, #rate-mini-peak { height: 1; }
     .-wide #rate-mini { display: none; }
-    .-narrow #bottom { height: 4; }
+    .-narrow #bottom { height: 4; border-top: solid $foreground 16%; }
     .-narrow #feed-bar, .-narrow #feed { padding: 0 1; }
     .-narrow #rate-box { display: none; }
-    .-narrow #side { display: none; border-left: none; }
+    .-narrow #side { display: none; }
     .-narrow.-detail #side { display: block; width: 100%; }
     .-narrow.-detail #table { display: none; }
+
+    /* Views 2 to 4. View 1 shows everything. */
+    .-wide.-view-2 #main, .-wide.-view-2 #split-lanes { display: none; }
+    .-wide.-view-2 #lanes { height: 1fr; }
+    .-wide.-view-3 #lanes, .-wide.-view-3 #split-lanes, .-wide.-view-3 #side, .-wide.-view-3 #split-side { display: none; }
+    .-wide.-view-4 #lanes, .-wide.-view-4 #split-lanes, .-wide.-view-4 #bottom, .-wide.-view-4 #split-bottom,
+    .-wide.-view-4 #rate-box { display: none; }
+    .-wide.-view-4 #side { width: 60%; }
 
     /* Modal Ask */
     Ask { align: center middle; background: $background 70%; }
