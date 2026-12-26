@@ -47,7 +47,8 @@ platform or other challenges. `--local-lab` permits services with private addres
 at once, shows a countdown, and asks for the challenges from about 3 minutes before the start: every 20 s, once right after the
 start, then every 5 s for a minute. Most platforms do not hand them out earlier. It waits longer if the platform says so.
 
-**New challenges.** The list is read every 20 s. New challenges are downloaded and solved, new hints and files reopen parked
+**New challenges.** The list is read every 20 s; `n` or the button reads it now. If the event announces its waves, press `t` and
+enter the times (`14:00, 18:30, 2026-12-27 10:00`): the list is then read right at each time and every 5 s for up to 2 minutes. New challenges are downloaded and solved, new hints and files reopen parked
 ones, and removed ones are stopped.
 
 **Load.** The number of parallel challenges follows this computer: it rises while less than half of the CPU is busy, and falls

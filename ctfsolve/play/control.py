@@ -22,7 +22,7 @@ def start_time(text: str, now: datetime | None = None) -> float | None:
     text, now = " ".join(text.split()).upper(), now or datetime.now()
     if text in ("", "NOW"):
         return 0.0 if text else None
-    for form in ("%Y-%m-%d %H:%M", "%H:%M", "%I:%M %p", "%I:%M%p"):
+    for form in (day + clock for day in ("%Y-%m-%d ", "") for clock in ("%H:%M", "%I:%M %p", "%I:%M%p")):
         try:
             at = datetime.strptime(text, form)
         except ValueError:
@@ -33,6 +33,18 @@ def start_time(text: str, now: datetime | None = None) -> float | None:
                 at += timedelta(days=1)
         return at.timestamp() if at > now else 0.0
     raise ValueError("Start time: write 10:30 or 2026-12-27 10:30, or leave it empty")
+
+
+def wave_times(text: str, now: datetime | None = None) -> list[float]:
+    """Times separated by commas, like start_time(). A time of day that has passed means tomorrow."""
+    now, out = now or datetime.now(), set()
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        try:
+            at = start_time(part, now) or start_time(f"{now + timedelta(days=1):%Y-%m-%d} {part}", now)
+        except ValueError:
+            raise ValueError(f"Cannot use {part[:20]!r}: write future times like 14:00, 18:30 or 2026-12-27 10:00") from None
+        out.add(at)
+    return sorted(out)
 
 
 @dataclass
@@ -75,6 +87,7 @@ class Controller(Protocol):
     cfg: PlayConfig
     started: float
     opens_at: float         # time.time() value while waiting for the event to begin, else 0
+    waves: list[float]      # time.time() values at which the operator expects new challenges, in order
     load: str               # what the automatic concurrency does, or ""
 
     def transcripts(self, cid: str) -> list[Path]: ...      # one file per stage, in order; kept between runs
@@ -82,6 +95,8 @@ class Controller(Protocol):
     async def start(self) -> None: ...            # connect, download, then solve; returns after connecting;
     #                                               raises ConnectError with a safe message
     async def stop(self) -> None: ...             # clean shutdown, state stays resumable; also called after a failed start
+    async def check_now(self) -> str: ...         # look for new challenges; returns what it found
+    async def set_waves(self, text: str) -> str: ...        # see wave_times(); empty clears them
     def paused(self) -> bool: ...
     async def pause(self, on: bool) -> None: ...
     async def skip(self, cid: str) -> str: ...    # these return a short result message

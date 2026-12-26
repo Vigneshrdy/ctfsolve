@@ -28,6 +28,7 @@ class Fake:
     def __init__(self, info, cfg, path, error=None, chals=()):
         self.info, self.cfg, self.error, self.calls = info, cfg, error, []
         self.bus, self.db, self.started, self.is_paused = Bus(), DB(path), time.time() - 754, False
+        self.waves = []
         self.attach, self.opens_at, self.load, self.folder = None, 0, "", path.parent
         for c in chals:
             self.db.put_chal(c)
@@ -68,7 +69,7 @@ def _method(name):
     return call
 
 
-for _name in ("skip", "retry", "race", "hint", "submit"):
+for _name in ("skip", "retry", "race", "hint", "submit", "check_now", "set_waves"):
     setattr(Fake, _name, _method(_name))
 
 
@@ -511,6 +512,32 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"gpt-6-luna", "my-model"} <= set(codex) and not set(codex) & set(claude))
         self.assertIn("openai/gpt-6-luna", other)
         self.assertEqual(tui.model_options("codex", cfg, "gpt-6-luna")[0][0], "gpt-6-luna")
+
+    async def test_wave_buttons_and_keys(self):
+        for size in (LARGE, SMALL):
+            with self.subTest(size=size):
+                app = self.app()
+                async with app.run_test(size=size) as pilot:
+                    await self.ready(pilot)
+                    ctl, shown = self.fakes[-1], lambda: str(app.screen.query_one("#wave-text").render())
+                    await self.until(pilot, lambda: "every 20 s" in shown())
+                    await pilot.click("#check-now")
+                    await pilot.press("n")
+                    await self.until(pilot, lambda: ctl.calls.count(("check_now",)) == 2)
+                    self.assertEqual(app.focused.id, "table")
+                    ctl.waves = [time.time() + 3725, time.time() + 9000]
+                    await self.until(pilot, lambda: "next wave in 1:0" in shown() and "+1 more" in shown())
+                    await pilot.click("#wave-times")
+                    await self.until(pilot, lambda: isinstance(app.screen, tui.Ask))
+                    self.assertEqual(app.screen.query_one("#answer", Input).value.count(":"), 2, "the current times")
+                    app.screen.query_one("#answer", Input).value = ""
+                    await pilot.press("enter")
+                    await self.until(pilot, lambda: ("set_waves", "") in ctl.calls)
+                    await pilot.press("t")
+                    await self.until(pilot, lambda: isinstance(app.screen, tui.Ask))
+                    await pilot.press("escape")
+                    await self.until(pilot, lambda: not isinstance(app.screen, tui.Ask))
+                    self.assertEqual(sum(c[0] == "set_waves" for c in ctl.calls), 1, "escape changes nothing")
 
     async def test_countdown_and_start_time(self):
         app = self.app(prefill=None)

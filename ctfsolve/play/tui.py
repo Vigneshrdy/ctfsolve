@@ -336,16 +336,16 @@ class ConnectScreen(Screen):
 class Ask(ModalScreen[str | None]):
     BINDINGS = [Binding("escape", "dismiss", "Cancel")]
 
-    def __init__(self, title: str, name: str, placeholder: str) -> None:
+    def __init__(self, title: str, name: str, placeholder: str, value: str = "") -> None:
         super().__init__()
-        self.heading, self.chal_name, self.placeholder = title, name, placeholder
+        self.heading, self.chal_name, self.placeholder, self.value = title, name, placeholder, value
 
     def compose(self) -> ComposeResult:
         is_flag = "flag" in self.heading.lower()
         with Vertical(id="ask", classes="flag-ask" if is_flag else "hint-ask"):
             yield Static(self.heading.upper(), id="ask-title", markup=False)
             yield Static(self.chal_name, id="ask-name", markup=False)
-            yield Input(placeholder=self.placeholder, id="answer", compact=True)
+            yield Input(self.value, placeholder=self.placeholder, id="answer", compact=True)
             yield Static("enter send  ·  esc cancel", classes="note", markup=False)
 
     def on_mount(self) -> None:
@@ -358,7 +358,7 @@ class Ask(ModalScreen[str | None]):
             card.styles.animate("offset", value=HOME, duration=0.18, easing="out_cubic")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.dismiss(event.value.strip() or None)
+        self.dismiss(event.value.strip())           # None only when cancelled
 
 
 # settings ----------------------------------------------------------------------------
@@ -721,6 +721,7 @@ class Dashboard(Screen):
         Binding("x", "act('race')", "Race"), Binding("h", "ask('hint')", "Hint"), Binding("f", "ask('submit')", "Flag"),
         Binding("o", "open", "Open"), Binding("w", "window", "Win"), Binding("l", "detail", "Log"),
         Binding("c", "settings", "Conf"), Binding("q", "app.quit", "Quit"),
+        Binding("n", "check", show=False), Binding("t", "waves", show=False),       # on the buttons
         Binding("escape", "detail(False)", show=False),
         Binding("1", "view(1)", "View", key_display="1-4"),
         *(Binding(str(n), f"view({n})", show=False) for n in (2, 3, 4)),
@@ -771,6 +772,12 @@ class Dashboard(Screen):
     def compose(self) -> ComposeResult:
         yield Static(id="head")
         yield Static(id="pipeline")
+        with Horizontal(id="waves"):
+            for label, name in (("Check for new challenges (n)", "check-now"), ("Wave times (t)", "wave-times")):
+                button = Button(label, id=name, compact=True)
+                button.can_focus = False            # the keys stay with the table
+                yield button
+            yield Static(id="wave-text")
         yield Static(id="celebrate")
         with Vertical(id="lanes", classes="-empty"):
             yield Static(id="lanes-head")
@@ -1771,6 +1778,7 @@ class Dashboard(Screen):
             out.append(line3)
 
         self.paint("#head", out)
+        self.draw_waves(now)
 
     def countdown(self, now: float) -> str:
         at = self.ctl.opens_at
@@ -1779,6 +1787,32 @@ class Dashboard(Screen):
         left = int(at - now)
         return (f"STARTS IN {left // 3600}:{left // 60 % 60:02}:{left % 60:02} "
                 f"({time.strftime('%a %H:%M', time.localtime(at))})")
+
+    def draw_waves(self, now: float) -> None:
+        out, waves = Text(no_wrap=True, overflow="ellipsis"), self.ctl.waves
+        if waves:
+            left, clock = int(waves[0] - now), time.strftime("%a %H:%M", time.localtime(waves[0]))
+            out.append(f"next wave in {left // 3600}:{left // 60 % 60:02}:{left % 60:02} ({clock})" if left > 0
+                       else f"looking for the {clock} wave", style=f"bold {theme_palette(self.app)[3]}")
+            if len(waves) > 1:
+                out.append(f"  +{len(waves) - 1} more", style=DIM)
+        elif not self.ctl.opens_at:
+            out.append(f"also checked every {self.ctl.cfg.limits.poll_seconds:g} s", style=DIM)
+        self.paint("#wave-text", out)
+
+    @on(Button.Pressed, "#check-now")
+    def action_check(self) -> None:
+        self.call("Checked", self.ctl.check_now())
+
+    @on(Button.Pressed, "#wave-times")
+    def action_waves(self) -> None:
+        def send(text: str | None) -> None:
+            if text is not None:
+                self.call("Wave times", self.ctl.set_waves(text))
+
+        now = ", ".join(time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) for t in self.ctl.waves)
+        self.app.push_screen(Ask("Wave times", "When do new challenges come out? Your local time; empty removes all.",
+                                 "14:00, 18:30, 2026-12-27 10:00", now), send)
 
     def draw_scope(self, now: float) -> None:
         last = int(now // BUCKET)
@@ -2011,6 +2045,9 @@ class PlayApp(App):
         border-bottom: solid $foreground 14%;
     }
     .-narrow #pipeline { display: none; }
+    #waves { height: 1; padding: 0 2; background: $background; }
+    .-narrow #waves { padding: 0 1; }
+    #wave-text { width: 1fr; height: 1; }
     #celebrate {
         layer: overlay;
         position: absolute;

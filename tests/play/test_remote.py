@@ -584,8 +584,8 @@ class RefusalTest(Base):
             await self.machine.health()
         count = lambda: self.node._nonces.execute("SELECT COUNT(*) FROM nonce").fetchone()[0]
         self.assertEqual(count(), 3)
-        with mock.patch.object(remote, "WINDOW", 0.02):
-            await asyncio.sleep(0.1)
+        with mock.patch.object(remote, "WINDOW", 0.5):
+            await asyncio.sleep(1.1)
             await self.machine.health()
         self.assertEqual(count(), 1)
 

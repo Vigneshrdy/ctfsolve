@@ -19,7 +19,7 @@ from . import flags, prompts
 from .backends import Session
 from .bus import Bus
 from .config import PlayConfig, Stage, save
-from .control import ConnectError
+from .control import ConnectError, wave_times
 from .db import DB
 from .gate import ABANDONED, UNCERTAIN
 from .load import Governor
@@ -88,6 +88,8 @@ class Host:
 LEAD = 170              # seconds before the start at which to begin asking for the challenges
 OPENING = 60            # seconds after the start in which they are expected any moment
 LOAD_EVERY = 5
+WAVE_EVERY = 5          # seconds between two looks at the list once a wave is due
+WAVE_FOR = 120          # seconds after which a wave that did not come is given up; normal polling goes on
 GONE = "no longer listed on the platform"
 
 
@@ -146,6 +148,10 @@ class Engine:
             self.db.put("start_at", start_at)
         start_at = self.db.get("start_at", 0)
         self.opens_at = start_at if start_at > time.time() else 0
+        self.waves: list[float] = [t for t in self.db.get("waves", []) if t > time.time() - WAVE_FOR]
+        self._poke = asyncio.Event()                    # the operator wants a look at the list now
+        self._answer: asyncio.Future | None = None      # what that look found
+        self._hold = 0.0                                # no request for the list before this time.time() value
         self.meter, self.governor = meter, Governor(cfg.limits.concurrency)
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
         self.gate = make_gate(self.db, platform, self.bus)
@@ -317,8 +323,7 @@ class Engine:
     async def _wait_open(self) -> list[Chal]:
         """The first listing. Platforms refuse it until the event begins, so ask gently from shortly before that."""
         start, told, delay = self.opens_at, False, 0.0
-        while (left := start - LEAD - time.time()) > 0:
-            await asyncio.sleep(min(left, 30))          # short steps: the computer may sleep in between
+        await self._nap(lambda: start - LEAD)
         fresh = not start                               # a login made hours ago may have expired
         while True:
             again = 0.0
@@ -329,19 +334,69 @@ class Engine:
                 chals = await self.platform.download(self.root)
                 if chals or time.time() >= start + OPENING:
                     self.opens_at = 0
+                    self._tell(f"The event is open: {len(chals)} challenges")
                     return chals
                 why = "no challenges yet"
             except PlatformError as e:
                 fresh, again, why = not isinstance(e, AuthError), e.retry_after or 0.0, str(e)
             now = time.time()
-            if now < start:
+            if now < start - LEAD:                      # the operator asked long before
+                delay = start - LEAD - now
+            elif now < start:
                 delay = min(20.0, start - now + 1)      # one request right after the start
             else:
                 delay = 5.0 if now < start + OPENING else min(60.0, max(20.0, delay * 1.5))
             if not told:
                 told = True
                 self.bus.emit("notice", level="info", text=f"not open yet ({why}); looking again until it is")
-            await asyncio.sleep(max(delay, again))
+            self._tell(f"Not open yet ({why})")
+            self._hold, due = now + max(again, 3), now + max(delay, again)
+            await self._nap(lambda: due)
+
+    async def _nap(self, until: Callable[[], float]) -> None:
+        """Wait for a time.time() value, which may change meanwhile, or for the operator's check_now()."""
+        while (left := until() - time.time()) > 0 and not self._poke.is_set():
+            both = [asyncio.ensure_future(asyncio.sleep(min(left, 30))),    # short: the computer may sleep in between
+                    asyncio.ensure_future(self._poke.wait())]
+            try:
+                await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in both:
+                    t.cancel()
+        self._poke.clear()
+
+    def _tell(self, found: str) -> None:
+        if self._answer and not self._answer.done():
+            self._answer.set_result(found)
+        self._answer = None
+
+    async def check_now(self) -> str:
+        if self.failed:
+            return self.failed
+        if (left := self._hold - time.time()) > 0:
+            return f"Checked a moment ago; possible again in {int(left) + 1} s"
+        self._answer = self._answer or asyncio.get_running_loop().create_future()
+        self._poke.set()
+        return await asyncio.shield(self._answer)
+
+    async def set_waves(self, text: str) -> str:
+        try:
+            self._keep_waves(wave_times(text))
+        except ValueError as e:
+            return str(e)
+        return "Waves: " + ", ".join(time.strftime("%a %d %b %H:%M", time.localtime(t)) for t in self.waves) \
+            if self.waves else "No wave times set; the list is still read regularly"
+
+    def _keep_waves(self, waves: list[float]) -> None:
+        self.waves = waves
+        self.db.put("waves", waves)
+
+    def _next_poll(self, last: float, delay: float) -> float:
+        """Right at the time of a wave, then often until it is there. Never earlier than the platform allows."""
+        due = last + delay
+        if self.waves:
+            due = min(due, max(self.waves[0], last + WAVE_EVERY))
+        return max(due, self._hold)
 
     @property
     def load(self) -> str:
@@ -364,19 +419,31 @@ class Engine:
 
     async def _poll_loop(self) -> None:
         delay = base = self.cfg.limits.poll_seconds
+        failed = False
         while True:
-            await asyncio.sleep(delay)
+            last = time.time()
+            if not failed:
+                self._hold = 0.0
+            await self._nap(lambda: self._next_poll(last, delay))
             try:
                 chals = await self.platform.poll(fresh=self._kept())
                 if new := [clean(c.name)[:40] for c in chals if self.db.chal(c.id) is None]:
                     self.bus.emit("notice", level="info", text=f"{len(new)} new: {', '.join(new[:8])}")
+                self._tell(f"{len(new)} new: {', '.join(new[:8])}" if new else "No new challenges")
+                due = [t for t in self.waves if t <= time.time()]
+                if due and (new or time.time() > due[-1] + WAVE_FOR):
+                    if not new:
+                        self.bus.emit("notice", level="warn", text="the wave did not come on time; still looking regularly")
+                    self._keep_waves([t for t in self.waves if t not in due])
                 for cid in self._intake(chals):
                     await self._rescope(cid)
                 await self._recheck({c.id for c in chals})
                 await self._score()
-                delay = base
+                delay, failed = base, False
             except Exception as e:
-                delay = min(delay * 2, 300)
+                delay, failed = min(delay * 2, 300), True
+                self._hold = time.time() + (getattr(e, "retry_after", None) or min(delay, 15))
+                self._tell(f"Could not read the list ({type(e).__name__}); trying again by itself")
                 self.bus.emit("notice", level="warn", text=f"polling failed ({type(e).__name__}); next in {delay}s")
 
     async def _score(self) -> None:

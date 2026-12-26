@@ -5,7 +5,7 @@ from datetime import datetime
 from unittest import mock
 
 from ctfsolve.play import load
-from ctfsolve.play.control import start_time
+from ctfsolve.play.control import start_time, wave_times
 
 
 class GovernorTest(unittest.TestCase):
@@ -57,6 +57,15 @@ class StartTest(unittest.TestCase):
         for bad in ("soon", "25:00", "10.30"):
             with self.assertRaises(ValueError):
                 start_time(bad, now)
+
+    def test_waves(self):
+        now = datetime(2026, 12, 26, 15, 0)
+        at = lambda *a: datetime(2026, 12, *a).timestamp()
+        self.assertEqual(wave_times("18:30, 14:00,2026-12-28 10:00, 6:30 pm,", now), [at(26, 18, 30), at(27, 14), at(28, 10)])
+        self.assertEqual(wave_times(" ", now), [])
+        for bad in ("soon", "18:30 19:30", "2026-12-25 10:00", "now"):
+            with self.assertRaises(ValueError):
+                wave_times(bad, now)
 
 
 if __name__ == "__main__":

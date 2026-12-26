@@ -1320,6 +1320,63 @@ class OpeningTest(Base):
         self.assertGreaterEqual(self.logins, 2)
         self.assertLessEqual(max(b - a for a, b in zip(late, late[1:])), 61)
 
+    async def polling(self, waves, answers, until):
+        """Run the poll loop until this time; returns the engine and when it asked."""
+        p, t0 = FakePlatform([], {}), self.now
+        e = self.engine(p, {})
+        self.addAsyncCleanup(e.stop)
+        e._keep_waves([t0 + w for w in waves])
+
+        async def poll(fresh=()):
+            self.asked.append(round(self.now - t0))
+            if self.now - t0 > until:
+                raise asyncio.CancelledError
+            res = answers(self.now - t0)
+            if isinstance(res, Exception):
+                raise res
+            return res
+        p.poll = poll
+        with self.sleep, contextlib.suppress(asyncio.CancelledError):
+            await e._poll_loop()
+        return e
+
+    async def test_a_wave_is_looked_for_at_its_time(self):
+        e = await self.polling([50, 500], lambda t: [chal("1")] if t >= 58 else [], 130)
+        self.assertEqual(self.asked[:8], [20, 40, 50, 55, 60, 80, 100, 120])
+        self.assertEqual((len(e.waves), e.db.get("waves")), (1, e.waves))
+
+    async def test_a_wave_that_does_not_come_ends_the_frequent_requests(self):
+        e = await self.polling([50], lambda t: [], 300)
+        self.assertEqual(e.waves, [])
+        self.assertLess(sum(50 <= t <= 300 for t in self.asked), 34)
+        self.assertEqual(sum("did not come" in ev.data.get("text", "") for ev in self.events), 1)
+
+    async def test_a_wave_respects_the_wait_the_platform_asks_for(self):
+        await self.polling([30], lambda t: PlatformError("HTTP 429", 60) if t < 40 else [], 200)
+        self.assertEqual(self.asked[:2], [20, 80])
+
+    async def test_check_now(self):
+        p = FakePlatform([chal("1")], {})
+        e = self.engine(p, {})
+        self.addAsyncCleanup(e.stop)
+        with mock.patch.object(engine_mod, "time", time):
+            await e.start()
+            async with asyncio.timeout(10):
+                while e.db.chal("1") is None or not any(t.get_name() == "poll" for t in e._loops):
+                    await asyncio.sleep(0.01)
+                self.assertEqual(await e.check_now(), "No new challenges")
+                p.chals["2"] = chal("2")
+                self.assertRegex(await e.check_now(), "^1 new: ")
+                p.poll = mock.AsyncMock(side_effect=PlatformError("HTTP 429", 60))
+                self.assertIn("Could not read", await e.check_now())
+                self.assertIn("possible again in", await e.check_now())
+            self.assertEqual(p.poll.await_count, 1)
+            self.assertIn("Cannot use", await e.set_waves("soon"))
+            self.assertTrue((await e.set_waves("2099-01-01 10:00")).startswith("Waves: "))
+            self.assertEqual(len(e.db.get("waves")), 1)
+            await e.set_waves("")
+            self.assertEqual(e.waves, [])
+
     async def test_the_start_time_survives_a_restart(self):
         p, at = FakePlatform([], {}), time.time() + 5000
         for given, want in ((at, at), (None, at), (0.0, 0)):
