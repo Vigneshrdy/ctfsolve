@@ -164,7 +164,7 @@ class ClaudeSession:
         d = self.cli.dir
         system = write_private(d / "system.txt", self.system)
         mcp = write_private(d / "mcp.json", json.dumps(
-            {"mcpServers": {"ctf": {"type": "http", "url": self.mcp_url}}}))
+            {"mcpServers": {"ctf": {"type": "http", "url": self.mcp_url}} if self.mcp_url else {}}))
         argv = [self.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--include-partial-messages", "--tools", "", "--strict-mcp-config", "--mcp-config", str(mcp),
                 "--allowedTools", "mcp__ctf__*", "--permission-mode", "dontAsk", "--setting-sources", "",

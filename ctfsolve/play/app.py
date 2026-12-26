@@ -64,6 +64,7 @@ def add_parser(sub) -> None:
     n.add_argument("folder", nargs="*", type=Path, help="event folders (default: the current one)")
     s = sub.add_parser("lessons", help="show what was learned")
     s.add_argument("--forget", type=int, metavar="N", help="delete lesson #N")
+    sub.add_parser("chat", help="chat with Claude; in an event folder it knows the run")
     w = sub.add_parser("worker", help="lend this machine's Docker and CLI login to an orchestrator on the tailnet")
     w.add_argument("--bind", required=True, metavar="IP:PORT", help="this machine's tailnet address")
     w.add_argument("--concurrency", type=int, default=3)
@@ -282,6 +283,10 @@ def main(args) -> int:
     if args.cmd in ("learn", "lessons"):
         from .memory import main as learn
         return learn(args)
+    if args.cmd == "chat":
+        from .chat import terminal
+        terminal(Path.cwd())
+        return 0
     if args.cmd == "worker":
         try:
             return asyncio.run(worker(args))

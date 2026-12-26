@@ -41,6 +41,10 @@ the challenge shows `needs you` with the candidate.
 **What a solver can reach.** Only the services that the platform lists for its challenge. Not the internet, this machine, the
 platform or other challenges. `--local-lab` permits services with private addresses.
 
+**Chat.** `a` opens a chat with Claude that knows the state of the run and the selected challenge; solving goes on meanwhile.
+`ctfsolve chat` does the same in a terminal, in any folder. It can only talk: it has no tools and changes nothing. Its tokens are
+shown in the chat and are not part of the run's totals.
+
 **Look.** The interface is animated (about a fifth of one CPU core). `TEXTUAL_ANIMATIONS=none` turns all motion off.
 
 **Before the event.** Enter the login and the start time (or `ctfsolve --start 10:30`) and leave it open. It checks the login

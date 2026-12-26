@@ -38,6 +38,7 @@ from textual.widgets import Button, Checkbox, Collapsible, DataTable, Footer, In
 
 from . import config, tui_art
 from .bus import Event
+from .chat import Chat, snapshot
 from .config import ConfigError, Machine, PlayConfig, Stage
 from .control import ConnectError, ConnectInfo, Controller
 from .prices import PRICES
@@ -689,6 +690,50 @@ class LogScreen(Screen):
                 box.write(Text(clean(line), style=style), scroll_end=end)
 
 
+class ChatScreen(Screen):
+    """Talk to Claude about the run or anything else. The conversation stays while the dashboard is open."""
+    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+
+    def __init__(self, cid: str | None, name: str) -> None:
+        super().__init__()
+        self.cid, self.about, self.drawn = cid, name, None
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="only-head", markup=False)
+        yield RichLog(id="only-log", min_width=10, wrap=True)
+        yield Input(placeholder="Ask about the run, the selected challenge or anything else; enter sends", id="say", compact=True)
+        yield Footer(show_command_palette=False, compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#say").focus()
+        self.draw()
+        self.set_interval(0.2, self.draw)
+
+    def draw(self) -> None:
+        chat = self.app.chat
+        now = (len(chat.history), chat.busy, self.size.width)
+        if now == self.drawn:
+            return
+        self.drawn = now
+        self.query_one("#only-head", Static).update(
+            "Chat" + (f"  about {self.about}" if self.about else "") + f"   {chat.tokens:,} tokens, ${chat.usd:.3f}")
+        box = self.query_one("#only-log", RichLog)
+        box.clear()
+        for who, text in chat.history:
+            box.write(Text(f"{who}", style=f"bold {self.app.accent if who == 'you' else DIM}"))
+            box.write(Text(text + "\n"))
+        if chat.busy:
+            box.write(Text("thinking...", style=DIM))
+
+    @on(Input.Submitted, "#say")
+    def say(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        if text and not self.app.chat.busy:
+            event.input.clear()
+            # on the app, so an answer still arrives after this screen is closed
+            self.app.run_worker(self.app.chat.ask(text, snapshot(self.app.controller.db.con, self.cid)))
+
+
 class Splitter(Static):
     """The border between two sections. Drag it to resize them, double-click it to undo that."""
     can_focus = False
@@ -723,7 +768,7 @@ class Dashboard(Screen):
         Binding("p", "pause", "Pause"), Binding("s", "act('skip')", "Skip"), Binding("r", "act('retry')", "Retry"),
         Binding("x", "act('race')", "Race"), Binding("h", "ask('hint')", "Hint"), Binding("f", "ask('submit')", "Flag"),
         Binding("o", "open", "Open"), Binding("w", "window", "Win"), Binding("l", "detail", "Log"),
-        Binding("c", "settings", "Conf"), Binding("q", "app.quit", "Quit"),
+        Binding("a", "chat", "Chat"), Binding("c", "settings", "Conf"), Binding("q", "app.quit", "Quit"),
         Binding("n", "check", show=False), Binding("t", "waves", show=False),       # on the buttons
         Binding("escape", "detail(False)", show=False),
         Binding("1", "view(1)", "View", key_display="1-4"),
@@ -1982,6 +2027,10 @@ class Dashboard(Screen):
     def action_settings(self) -> None:
         self.app.push_screen(SettingsScreen())
 
+    def action_chat(self) -> None:
+        cid = self.current()
+        self.app.push_screen(ChatScreen(cid, self.rows[cid].name if cid else ""))
+
 
 # app --------------------------------------------------------------------------------------------
 
@@ -2159,6 +2208,7 @@ class PlayApp(App):
     RichLog { background: $background; scrollbar-size-vertical: 1; }
     #only-head { height: 1; padding: 0 1; background: $panel; }
     #only-writeup { height: 1fr; display: none; background: $surface; padding: 0 1; }
+    #say { margin: 0 1; }
     #only-log { height: 1fr; background: $surface; padding: 0 1; }
     #log { height: 1fr; background: $surface; padding: 0 1; }
 
@@ -2247,6 +2297,7 @@ class PlayApp(App):
         self.make_controller, self.cfg, self.config_path, self.prefill = make_controller, cfg, config_path, prefill
         self.controller: Controller | None = None
         self.event_name = ""
+        self.chat = Chat()
         self.accent = DARK.accent
         self.quitting = False
         # chatty kinds have their own queue, so a flood of log lines cannot push out a status change
@@ -2333,6 +2384,7 @@ class PlayApp(App):
         self.run_worker(leave())
 
     async def on_unmount(self) -> None:
+        await self.chat.close()
         if self.controller and not self.quitting:
             self.quitting = True
             with contextlib.suppress(asyncio.TimeoutError):

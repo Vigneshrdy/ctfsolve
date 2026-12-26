@@ -14,9 +14,12 @@ from textual.widgets import Button, Checkbox, Collapsible, DataTable, Input, Mar
 
 from ctfsolve.play import config, tui
 from ctfsolve.play.bus import Bus, Event
+from ctfsolve.play.chat import Chat
 from ctfsolve.play.control import ConnectError, ConnectInfo
 from ctfsolve.play.db import DB
 from ctfsolve.play.types import Chal, Status
+
+from .fakes import FakeSession
 
 SMALL, LARGE = (80, 24), (160, 50)
 SECRET = "ctfd_s3cr3t_value"
@@ -488,6 +491,21 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             app.screen.select_challenge("c2")
             await pilot.press("enter")
             await self.until(pilot, lambda: isinstance(app.screen, tui.LogScreen) and "No model" in text())
+
+    async def test_chat(self):
+        app = self.app()
+        app.chat = Chat(lambda *a: FakeSession(*a, [("say", "Because [b]it[/b] ran out of turns")]))
+        async with app.run_test(size=LARGE) as pilot:
+            await self.ready(pilot)
+            await pilot.press("a")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.ChatScreen))
+            await pilot.press(*"why", "enter")
+            text = lambda: "\n".join(s.text for s in app.screen.query_one("#only-log").lines)
+            await self.until(pilot, lambda: "[b]it[/b] ran out" in text())
+            self.assertIn("why", text())
+            self.assertIn("Selected challenge:", app.chat.session.messages[0])
+            await pilot.press("escape")
+            await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard))
 
     async def test_writeup_next_to_the_log(self):
         app = self.app()
