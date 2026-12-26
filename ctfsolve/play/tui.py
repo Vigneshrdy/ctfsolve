@@ -225,6 +225,8 @@ class ConnectScreen(Screen):
         yield Static(id="hero", markup=False)
         with Center(), Vertical(id="connect-shell"):
             with VerticalScroll(id="connect"):
+                if i.saved:
+                    yield Label(i.saved, id="saved")
                 yield row("Event URL", Input(i.url, placeholder="https://ctf.example.com", id="url", compact=True))
                 yield row("Token", Input(i.token, password=True, placeholder="API token", id="token", compact=True))
                 yield Label("── or sign in with credentials", classes="divider")
@@ -234,7 +236,7 @@ class ConnectScreen(Screen):
                 with Collapsible(title="Advanced", collapsed=True, id="advanced"):
                     yield from limit_rows(self.app.cfg)
             with Horizontal(classes="bar"):
-                yield Button("Connect", variant="primary", id="go", compact=True)
+                yield Button("Continue" if i.saved else "Connect", variant="primary", id="go", compact=True)
                 yield Button("Settings", id="settings", compact=True)
                 yield Static(self.error, id="error", markup=False)
             yield Static("ctrl+q quit", id="connect-hint", classes="note", markup=False)
@@ -1780,6 +1782,7 @@ class PlayApp(App):
     #connect CollapsibleTitle { color: $accent; padding: 0; }
     ConnectScreen .bar { background: $panel; padding: 0 2; height: auto; min-height: 1; max-height: 3; }
     ConnectScreen .bar #error { margin-left: 1; }
+    #saved { color: $success; text-style: bold; }
     #connect-hint { padding: 0 2; height: 1; text-align: right; color: $foreground 45%; }
     #connect-horizon { width: 100%; height: 1; margin-top: 2; }
     ConnectScreen.-narrow #connect-horizon { display: none; }

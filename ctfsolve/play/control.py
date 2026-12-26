@@ -22,6 +22,7 @@ class ConnectInfo:
     username: str = ""
     password: str = field(default="", repr=False)
     rules_ok: bool = False                           # operator confirmed that the event allows AI agents
+    saved: str = ""                                  # what the event folder already holds, shown at the login
 
     def problem(self) -> str | None:
         """Why these details cannot be used yet, or None when they are complete."""

@@ -82,8 +82,8 @@ def event_folder(url: str) -> Path:
     return Path("runs") / (re.sub(r"[^A-Za-z0-9.-]", "_", name) or "event")
 
 
-def here(args) -> None:
-    """Start in the current folder, or continue the run it holds."""
+def here(args) -> str:
+    """Start in the current folder, or continue the run it holds. Returns what is saved there."""
     root = Path.cwd()
     if root in (Path.home(), Path("/")):
         raise ConfigError("make a folder for the event first: mkdir my-ctf && cd my-ctf && ctfsolve")
@@ -93,7 +93,11 @@ def here(args) -> None:
         args.resume = True
         db = DB(state)
         args.url = args.url or db.get("event")
+        states = [db.state(c.id)["status"] for c in db.chals()]
         db.close()
+        if states:
+            return f"Saved run: {states.count('solved')} of {len(states)} solved. Log in to continue."
+    return ""
 
 
 def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
@@ -248,15 +252,14 @@ def main(args) -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
     try:
-        if args.here:
-            here(args)
+        saved = here(args) if args.here else ""
         cfg = configure(args)
     except ConfigError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     password = os.environ.get("CTF_PASSWORD", "") if args.username else ""
     info = ConnectInfo(url=args.url or "", token="" if args.username else os.environ.get("CTF_TOKEN", ""),
-                       username=args.username or "", password=password, rules_ok=args.rules_allow_ai)
+                       username=args.username or "", password=password, rules_ok=args.rules_allow_ai, saved=saved)
     make = partial(build, out=args.out, config_path=args.config, resume=args.resume or args.here, windows=not args.headless,
                    web=args.web, web_public=args.web_public)
     if not args.headless:
