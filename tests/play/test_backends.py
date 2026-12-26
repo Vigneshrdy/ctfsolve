@@ -1,6 +1,7 @@
 """CLI sessions against stub executables: flags, environment, usage parsing, limits, cleanup. No tokens."""
 
 import asyncio
+import base64
 import json
 import os
 import stat
@@ -322,7 +323,21 @@ class ToolServerTest(unittest.IsolatedAsyncioTestCase):
         async def a(name, args): return "ok"
         _, url = self.srv.register(a)
         self.assertTrue(url.startswith("http://127.0.0.1:"))
-        self.assertEqual([t["name"] for t in TOOLS], ["run", "submit"])
+        self.assertEqual([t["name"] for t in TOOLS], ["run", "view", "submit"])
+
+    async def test_a_picture_is_sent_as_an_image(self):
+        server = ToolServer()
+        server.start()
+        self.addCleanup(server.stop)
+
+        async def handler(name, args):
+            return b"\xff\xd8\xffpicture"
+        _, url = server.register(handler)
+        body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"view","arguments":{"path":"a"}}}'
+        reply = await asyncio.to_thread(lambda: json.loads(urllib.request.urlopen(url, body, timeout=5).read()))
+        content, = reply["result"]["content"]
+        self.assertEqual((content["type"], content["mimeType"]), ("image", "image/jpeg"))
+        self.assertEqual(base64.b64decode(content["data"]), b"\xff\xd8\xffpicture")
         for body in (b"[]", b"{", b'{"id":1}'):
             with self.assertRaises(urllib.error.HTTPError) as e:
                 await asyncio.to_thread(urllib.request.urlopen, urllib.request.Request(url, body))

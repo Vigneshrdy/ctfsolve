@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from .types import Chal, ExecResult, Service
 
-IMAGE = "ctfsolve-play:1"
+IMAGE = "ctfsolve-play:2"
 RUN_LABEL = "ctfsolve.play"
 CHAL_LABEL = "ctfsolve.chal"
 LOCAL_DOCKER = "/var/run/docker.sock"

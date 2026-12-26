@@ -1,4 +1,4 @@
-"""Minimal MCP server (streamable HTTP, JSON answers) exposing exactly two tools: run and submit.
+"""Minimal MCP server (streamable HTTP, JSON answers) exposing exactly three tools: run, view and submit.
 
 One server per orchestrator, bound to loopback. Every solver session gets its own unguessable path, so one solver
 cannot act on another challenge. Sandboxes have no route to the host, so challenge code cannot reach this port.
@@ -7,6 +7,7 @@ cannot act on another challenge. Sandboxes have no route to the host, so challen
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import secrets
@@ -26,11 +27,14 @@ TOOLS = [
          "cmd": {"type": "string"},
          "timeout": {"type": "integer", "description": "seconds, default 60, max 300"}},
          "required": ["cmd"]}},
+    {"name": "view",
+     "description": "Look at an image file in /work (scaled to 1024 px). Crop or convert it with run first to see details.",
+     "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
     {"name": "submit",
      "description": "Submit a flag that appeared in command output.",
      "inputSchema": {"type": "object", "properties": {"flag": {"type": "string"}}, "required": ["flag"]}},
 ]
-Handler = Callable[[str, dict], Awaitable[str]]
+Handler = Callable[[str, dict], Awaitable[str | bytes]]      # bytes: a JPEG
 
 
 class _Server(ThreadingHTTPServer):
@@ -112,7 +116,7 @@ class ToolServer:
             t.cancel()
         await asyncio.gather(*calls, return_exceptions=True)
 
-    async def _tracked(self, key: str, handler: Handler, name: str, args: dict) -> str:
+    async def _tracked(self, key: str, handler: Handler, name: str, args: dict) -> str | bytes:
         if key not in self._handlers:       # revoked between the request and this call
             raise asyncio.CancelledError
         task, calls = asyncio.current_task(), self._calls.setdefault(key, set())
@@ -151,4 +155,6 @@ class ToolServer:
         except Exception as e:      # the model gets a short message; the session must survive a broken tool call
             log.exception("tool call failed")
             text, failed = f"tool error: {type(e).__name__}", True
-        return {"content": [{"type": "text", "text": text}], "isError": failed}
+        content = {"type": "text", "text": text} if isinstance(text, str) else \
+            {"type": "image", "data": base64.b64encode(text).decode(), "mimeType": "image/jpeg"}
+        return {"content": [content], "isError": failed}

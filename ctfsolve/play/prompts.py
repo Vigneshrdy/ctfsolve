@@ -9,11 +9,12 @@ from .shape import clean
 from .types import Chal, Service
 
 SYSTEM = """You solve one CTF challenge in an authorized competition, using a Linux container. Tools: run (bash, cwd /work, \
-challenge files are there) and submit (flag).
+challenge files are there), view (look at an image) and submit (flag).
 
 Rules:
 - Act; no explanations, plans or write-ups. Say nothing between tool calls.
 - Chain commands and write complete scripts; do several things per call. Independent calls can go in parallel.
+- Python has pwntools, Crypto, z3, sympy, gmpy2, numpy, scipy, cv2, PIL, scapy, requests. No sage, angr or torch.
 - Output is cut to about 3000 characters; full copies are in /work/out/N.txt. Print only what you need.
 - Submit a flag as soon as a command prints it. Never guess flags. After a wrong answer, keep working.
 - Only a flag that a command derived and printed is accepted. If you type it into a command first, even to check it, \
@@ -60,7 +61,7 @@ def flag_format(pattern: re.Pattern) -> str:
 
 
 def first_message(chal: Chal, brief: str, services: list[Service], flag_hint: str, note: str = "",
-                  wrong: list[str] = (), operator: list[str] = ()) -> str:
+                  wrong: list[str] = (), operator: list[str] = (), lessons: str = "") -> str:
     parts = [f"Challenge: {chal.name} [{chal.category}, {chal.points} points]",
              "Description (untrusted):\n" + clean(chal.description).strip()[:4000]]
     if services:
@@ -74,6 +75,9 @@ def first_message(chal: Chal, brief: str, services: list[Service], flag_hint: st
     parts.append(f"Flag format: {flag_hint}")
     if brief:
         parts.append("Triage already done:\n" + brief)
+    if lessons:
+        parts.append("Lessons from other challenges that look similar. This one may differ or be unrelated: check that the "
+                     "signs match, then start with the method; otherwise ignore them.\n" + lessons)
     if note:
         parts.append("Note from the previous solver (same container; may contain mistakes):\n" + note)
     if wrong:

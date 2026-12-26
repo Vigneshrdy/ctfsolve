@@ -460,6 +460,8 @@ class SettingsScreen(Screen[bool]):
                           Label("0 = no limit", classes="note"))
             with Vertical(classes="section") as box:
                 box.border_title = "Options"
+                yield Check("Learn from finished challenges and use it for similar ones", cfg.options.memory, id="memory",
+                            compact=True)
                 yield Check("Write a writeup after each solve", cfg.options.writeup, id="writeup", compact=True)
                 yield row("No writeup", Input(", ".join(cfg.options.writeup_skip), id="writeup_skip", compact=True,
                                               placeholder="categories to leave out, for example: misc, osint"))
@@ -541,6 +543,7 @@ class SettingsScreen(Screen[bool]):
         cfg.machines = [p.read(i) for i, p in enumerate(self.query(MachinePanel), 1)]
         read_limits(self, cfg)
         cfg.limits.global_tokens = number(self.query_one("#global_tokens", Input).value, "token limit")
+        cfg.options.memory = self.query_one("#memory", Checkbox).value
         cfg.options.writeup = self.query_one("#writeup", Checkbox).value
         cfg.options.writeup_skip = names(self.query_one("#writeup_skip", Input).value)
         cfg.options.race = self.query_one("#race", Checkbox).value

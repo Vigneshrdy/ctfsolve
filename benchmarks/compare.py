@@ -151,7 +151,7 @@ def new(out: Path) -> None:
     start = time.monotonic()
     with open(out / "new.log", "w") as log:
         p = subprocess.run([sys.executable, "-m", "ctfsolve", "play", URL, "--rules-allow-ai", "--headless",
-                            "--until-done", "--local-lab", "--concurrency", str(PARALLEL),
+                            "--until-done", "--local-lab", "--no-memory", "--concurrency", str(PARALLEL),
                             "--config", str(out / "none.toml"), "--out", str(out / "new"),
                             *(a for i in ids for a in ("--only", i))], cwd=ROOT, stdout=log, stderr=log)
     (out / "new.wall.txt").write_text(str(time.monotonic() - start))

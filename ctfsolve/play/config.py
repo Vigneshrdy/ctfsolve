@@ -58,6 +58,7 @@ class Filters:
 class Options:
     writeup: bool = True
     writeup_skip: list[str] = field(default_factory=list)   # categories without a writeup
+    memory: bool = True            # learn from finished challenges and show the lessons to solvers of similar ones
     race: bool = False             # allow the manual race action
     local_lab: bool = False        # permit private addresses as challenge services
     submit: str = "orchestrator"   # the only supported place: one gate, one record of what was sent

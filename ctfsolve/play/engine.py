@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import flags, prompts
+from . import flags, memory, prompts
 from .backends import Session
 from .bus import Bus
 from .config import PlayConfig, Stage, save
@@ -88,6 +88,8 @@ class Host:
 LEAD = 170              # seconds before the start at which to begin asking for the challenges
 OPENING = 60            # seconds after the start in which they are expected any moment
 LOAD_EVERY = 5
+LEARN_EVERY = 2
+LEARN_WAIT = 300        # after a usage limit
 WAVE_EVERY = 5          # seconds between two looks at the list once a wave is due
 WAVE_FOR = 120          # seconds after which a wave that did not come is given up; normal polling goes on
 GONE = "no longer listed on the platform"
@@ -126,7 +128,8 @@ class Engine:
                  parse_services: Callable[[Chal], tuple[list[Service], list[str]]],
                  make_gate: Callable, cleanup: Callable | None = None, config_path: Path | None = None,
                  resume: bool = False, bus: Bus | None = None, attach: Callable | None = None,
-                 make_remote: Callable | None = None, start_at: float | None = None, meter=None):
+                 make_remote: Callable | None = None, start_at: float | None = None, meter=None,
+                 memory: memory.Memory | None = None):
         self.root = Path(root)
         self.state = self.root / ".ctfsolve"
         if (self.state / "state.sqlite").exists() and not resume:
@@ -153,6 +156,9 @@ class Engine:
         self._answer: asyncio.Future | None = None      # what that look found
         self._hold = 0.0                                # no request for the list before this time.time() value
         self.meter, self.governor = meter, Governor(cfg.limits.concurrency)
+        self.memory = memory
+        self._unlearned: set[str] = set()       # writing a lesson failed; the next start tries again
+        self._learn_after = 0.0
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
         self.gate = make_gate(self.db, platform, self.bus)
         self.gate.on_solved(self._on_solved)
@@ -237,6 +243,8 @@ class Engine:
             await self._score()
             await self._check_machines()
             self._loops.append(asyncio.create_task(self._poll_loop(), name="poll"))
+            if self.memory:
+                self._loops.append(asyncio.create_task(self._learn_loop(), name="learn"))
             if len(self.hosts) > 1:
                 self._loops.append(asyncio.create_task(self._health_loop(), name="health"))
             await self._schedule_loop()
@@ -576,6 +584,48 @@ class Engine:
                 return cid, h
         return None
 
+    def _to_learn(self) -> tuple[str, str] | None:
+        """The next finished challenge without a lesson, and its key."""
+        if not self.memory or not self.cfg.options.memory or not self.ready.is_set() or self._held(self.hosts[""]) \
+                or time.monotonic() < self._learn_after:
+            return None
+        for c in self.db.chals():
+            if c.id not in self.active and (won := memory.outcome(self.db, c.id)) is not None:
+                if shown := self.db.get(f"lessons:{c.id}", []):         # did they help?
+                    self.db.put(f"lessons:{c.id}", [])
+                    self.memory.count(shown, won)
+                key = f"{self.platform.base_url}|{c.id}"
+                if c.id not in self._unlearned and self.memory.needs(key, won):
+                    return c.id, key
+        return None
+
+    async def _learn_loop(self) -> None:
+        while True:
+            await asyncio.sleep(LEARN_EVERY)
+            if not (job := self._to_learn()):
+                continue
+            try:
+                text = await memory.learn(self.db, *job, self.memory, self.cfg.stages[0], self.make_session, self.server,
+                                          self.cfg.prices)
+                if text:
+                    self.bus.emit("notice", level="info", text=f"learned from {clean(self.db.chal(job[0]).name)[:60]}")
+            except memory.Busy:
+                self._learn_after = time.monotonic() + LEARN_WAIT
+            except Exception as e:              # learning only helps; solving goes on without it
+                log.warning("no lesson from %s: %s", job[0], type(e).__name__)
+                self._unlearned.add(job[0])
+            self.wake.set()
+
+    def _lessons(self, chal: Chal, brief: str) -> str:
+        if not self.memory or not self.cfg.options.memory:
+            return ""
+        found = self.memory.recall(f"{self.platform.base_url}|{chal.id}", chal, brief)
+        if found:
+            self.db.put(f"lessons:{chal.id}", sorted({*self.db.get(f"lessons:{chal.id}", []), *(s.id for s in found)}))
+            self.bus.emit("notice", level="info", text=f"{clean(chal.name)[:40]}: uses what was learned from "
+                                                       + ", ".join(s.name[:40] for s in found))
+        return memory.present(found)
+
     async def _schedule_loop(self) -> None:
         while True:
             self.wake.clear()
@@ -594,7 +644,7 @@ class Engine:
                 self._launch(*pick)
             limits = [h.limited_until for h in self.hosts.values() if not h.down and now < h.limited_until]
             waiting_on_limit = bool(limits) or not self.ready.is_set()
-            if not self.active and not waiting_on_limit:
+            if not self.active and not waiting_on_limit and not self._to_learn():
                 self.idle.set()
             else:
                 self.idle.clear()
@@ -777,7 +827,7 @@ class Engine:
                       backend=stage.backend)
         wrong = [r["flag"] for r in self.db.submissions(cid) if r["status"] == "wrong"]
         msg = prompts.first_message(chal, st["brief"], services, prompts.flag_format(flags.derive_pattern("", chal)),
-                                    st["note"], wrong, self.db.get(f"hints:{cid}", []))
+                                    st["note"], wrong, self.db.get(f"hints:{cid}", []), self._lessons(chal, st["brief"]))
         try:
             return run, await run.run(msg)
         finally:

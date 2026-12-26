@@ -28,6 +28,7 @@ from .db import DB
 from .engine import Engine
 from .gate import Gate
 from .load import Meter
+from .memory import Memory, default_path
 from .platform import CTFPlatform
 from .remote import RemoteMachine, WorkerNode, worker_key
 from .shape import clean
@@ -54,10 +55,15 @@ def add_parser(sub) -> None:
     p.add_argument("--only", action="append", metavar="ID", help="only this challenge id (repeatable)")
     p.add_argument("--min-points", type=int)
     p.add_argument("--max-points", type=int)
+    p.add_argument("--no-memory", action="store_true", help="neither use nor write lessons (for fair comparisons)")
     p.add_argument("--stages", type=int, help="use only the first N stages")
     p.add_argument("--web", metavar="IP:PORT", help="phone dashboard on a loopback or tailnet address")
     p.add_argument("--web-public", metavar="ORIGIN", default="",
                    help="serve --web only behind a TLS proxy at this address, e.g. https://ctf.example.org")
+    n = sub.add_parser("learn", help="write lessons from past or running events into the memory")
+    n.add_argument("folder", nargs="*", type=Path, help="event folders (default: the current one)")
+    s = sub.add_parser("lessons", help="show what was learned")
+    s.add_argument("--forget", type=int, metavar="N", help="delete lesson #N")
     w = sub.add_parser("worker", help="lend this machine's Docker and CLI login to an orchestrator on the tailnet")
     w.add_argument("--bind", required=True, metavar="IP:PORT", help="this machine's tailnet address")
     w.add_argument("--concurrency", type=int, default=3)
@@ -75,6 +81,8 @@ def configure(args) -> PlayConfig:
             setattr(section, key, value)
     if args.concurrency is not None:
         cfg.limits.auto = False
+    if args.no_memory:
+        cfg.options.memory = False
     if args.local_lab:
         cfg.options.local_lab = True
     if args.stages:
@@ -147,7 +155,8 @@ def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: 
         parse_services=lambda c: parse_services(c, platform_url=info.url, also=platform.base_url,
                                                 local_lab=cfg.options.local_lab),
         attach=lambda cid: holder["w"].attach(cid) if "w" in holder else None, make_remote=make_remote,
-        start_at=start_time(info.start), meter=Meter())
+        start_at=start_time(info.start), meter=Meter(),
+        memory=Memory(default_path()))
     if windows:
         holder["w"] = Windows(engine.state / "live", engine.run_id, bus)
     dash = None
@@ -270,6 +279,9 @@ async def headless(engine: Engine, until_done: bool) -> int:
 
 def main(args) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    if args.cmd in ("learn", "lessons"):
+        from .memory import main as learn
+        return learn(args)
     if args.cmd == "worker":
         try:
             return asyncio.run(worker(args))

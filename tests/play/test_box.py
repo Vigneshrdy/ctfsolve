@@ -19,7 +19,10 @@ from unittest import mock
 
 from ctfsolve.play import box
 from ctfsolve.play.box import BoxError, DockerBox, cleanup, parse_services
+from ctfsolve.play.bus import Bus
+from ctfsolve.play.config import PlayConfig
 from ctfsolve.play.types import Chal, Service
+from ctfsolve.play.worker import Tools
 
 DNS = {
     "ctf.example": ["93.184.216.10", "2606:2800:220:1::10"],
@@ -427,10 +430,25 @@ class DockerBoxTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(1)
         self.assertEqual((await b.exec("ps -eo stat= | grep -c ^Z")).output, b"0\n", "orphans must be reaped")
 
+    async def test_view_an_image(self):
+        b = self.box("a")
+        await b.start()
+        await b.exec("python3 -c \"from PIL import Image; Image.new('RGBA', (3000, 1500), (255, 0, 0, 255)).save('a b.png')\"; "
+                     "echo no > text.png")
+        tools = Tools(Chal("a", "x"), b, mock.Mock(runs=lambda cid: []), None, Bus(), PlayConfig(), self.tmp, 1, "")
+        jpeg = await tools("view", {"path": "a b.png"})
+        self.assertIsInstance(jpeg, bytes)
+        self.assertEqual((jpeg[:3], len(jpeg) < 100_000), (b"\xff\xd8\xff", True))
+        for path in ("text.png", "missing.png", "/etc/shadow", "$(id)", "--help"):
+            self.assertTrue((await tools("view", {"path": path})).startswith("cannot show it"), path)
+        tools.end("cap")
+        self.assertIn("STAGE OVER", await tools("view", {"path": "a b.png"}))
+
     async def test_toolset(self):
         b = self.box("a")
         await b.start()
-        r = await b.exec("python3 -c 'import pwn, Crypto.Cipher.AES, z3, sympy, gmpy2, requests, scapy.all, PIL, numpy' "
+        r = await b.exec("python3 -c 'import pwn, Crypto.Cipher.AES, z3, sympy, gmpy2, requests, scapy.all, PIL, numpy, cv2, "
+                         "scipy.signal, websocket, pyzbar.pyzbar, pytesseract, ecdsa, qrcode' "
                          "&& which file strings exiftool binwalk checksec zsteg steghide stegseek gdb r2 ltrace strace gcc "
                          "make foremost fls tshark john unzip 7z xz zip qpdf pdftotext tesseract ffmpeg sox openssl curl "
                          "ncat nc socat jq rg upx node php java jadx apktool | wc -l", 120)

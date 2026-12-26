@@ -75,7 +75,7 @@ class HereTest(unittest.TestCase):
         cfg.stages, cfg.filters.categories = cfg.stages[1:], ["web"]
         config.save_defaults(cfg)
         args = Namespace(here=True, config=Path("config.toml"), concurrency=None, budget=None, category=None, only=None,
-                         min_points=None, max_points=None, local_lab=False, stages=None)
+                         min_points=None, max_points=None, local_lab=False, stages=None, no_memory=False)
         got = app.configure(args)
         self.assertEqual((got.stages, got.filters.categories), (cfg.stages, []))
         config.save(PlayConfig(), self.root / "config.toml")

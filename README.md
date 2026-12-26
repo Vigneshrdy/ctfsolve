@@ -12,7 +12,7 @@ Once per machine (needs `uv`, Docker, and a logged-in `claude`, `codex` or `open
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e .
-docker build -t ctfsolve-play:1 -f sandbox/play.Dockerfile sandbox/
+docker build -t ctfsolve-play:2 -f sandbox/play.Dockerfile sandbox/
 ```
 
 To have the command everywhere: `ln -s "$PWD/.venv/bin/ctfsolve" ~/.local/bin/ctfsolve`.
@@ -50,6 +50,12 @@ start, then every 5 s for a minute. Most platforms do not hand them out earlier.
 **New challenges.** The list is read every 20 s; `n` or the button reads it now. If the event announces its waves, press `t` and
 enter the times (`14:00, 18:30, 2026-12-27 10:00`): the list is then read right at each time and every 5 s for up to 2 minutes. New challenges are downloaded and solved, new hints and files reopen parked
 ones, and removed ones are stopped.
+
+**Memory.** After each solved or given-up challenge the first model writes a short lesson: signs, method, traps, first step. A new
+challenge that looks similar gets up to two of them in its first message. Lessons are kept for all events in
+`~/.local/share/ctfsolve/memory.sqlite`, never contain a flag, and are dropped after four uses without a solve.
+`ctfsolve lessons` lists them, `ctfsolve lessons --forget N` deletes one, `ctfsolve learn <event folder>` learns from past
+events. Model weights do not change. `--no-memory` or the settings turn it off.
 
 **Load.** The number of parallel challenges follows this computer: it rises while less than half of the CPU is busy, and falls
 above 65%, or when memory runs low. After 2 minutes without key or mouse (KDE) these are 75% and 90%. There is always at least

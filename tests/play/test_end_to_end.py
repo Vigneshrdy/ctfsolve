@@ -11,7 +11,7 @@ from unittest import mock
 
 from textual.widgets import DataTable
 
-from ctfsolve.play import app, backends, box, tui
+from ctfsolve.play import app, backends, box, memory, tui
 from ctfsolve.play.config import PlayConfig, Stage
 from ctfsolve.play.control import ConnectInfo
 
@@ -64,7 +64,7 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         start = session.start
 
         async def scripted(message):
-            if "Hidden" in message:
+            if "Hidden" in message and system != memory.SYSTEM:
                 session.script = [("submit", "ctf{invented_by_the_model}"), ("run", self.reach), ("run", DECODE),
                                   ("run", self.ask), ("submit", HIDDEN)]
                 self.control.append(await asyncio.to_thread(

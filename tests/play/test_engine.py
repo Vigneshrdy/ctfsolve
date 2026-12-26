@@ -1035,7 +1035,7 @@ class OperatorTest(PollTest):
         await asyncio.sleep(0.2)
         self.assertEqual(len(self.sessions), count)
         await e.pause(False)
-        await self.until(lambda: len(self.sessions) > count)
+        await self.until(lambda: len(self.sessions) > count and self.sessions[count].messages)
         self.assertIn("try xor", self.sessions[count].messages[0])
         self.assertEqual(await e.skip("1"), "skipped")
         await self.until(lambda: "1" not in e.active)

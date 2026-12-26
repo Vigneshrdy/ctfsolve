@@ -7,6 +7,7 @@ handoff note instead, so the note is written from a cached prefix and works the 
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import inspect
 import json
 import os
 import secrets
+import shlex
 import stat
 import time
 from contextlib import suppress
@@ -167,8 +169,21 @@ def _copy(f, wanted: str, root: int, note: Callable) -> None:
             os.unlink(part, dir_fd=root)
 
 
+VIEW_BYTES = 1_000_000
+VIEW = """import base64, io, sys
+from PIL import Image
+im = Image.open(sys.argv[1])
+im = im.convert("RGBA")
+im.thumbnail((1024, 1024))
+page = Image.new("RGB", im.size, "white")
+page.paste(im, mask=im.getchannel("A"))
+out = io.BytesIO()
+page.save(out, "JPEG", quality=85)
+print(base64.b64encode(out.getvalue()).decode())"""
+
+
 class Tools:
-    """The `run` and `submit` tools for one stage, with loop detection and the stage caps."""
+    """The `run`, `view` and `submit` tools for one stage, with loop detection and the stage caps."""
 
     def __init__(self, chal: Chal, box: Box, db: DB, gate, bus: Bus, cfg: PlayConfig, evidence: Path,
                  stage_no: int, source: str, ready: asyncio.Event | None = None):
@@ -195,7 +210,7 @@ class Tools:
         if self._idle >= IDLE_TURN_LIMIT:
             self.end(f"no new information in {IDLE_TURN_LIMIT} turns")
 
-    async def __call__(self, name: str, args: dict) -> str:
+    async def __call__(self, name: str, args: dict) -> str | bytes:
         if self.ready:
             await self.ready.wait()
         if self.solved.is_set():
@@ -206,11 +221,28 @@ class Tools:
                 return prompts.HANDOFF
             self._last_word = bool(self.stop_reason)
             return await self._submit(str(args.get("flag", "")))
-        if name != "run":
+        if name not in ("run", "view"):
             return "unknown tool"
         if self.stop_reason:
             return prompts.HANDOFF
+        if name == "view":
+            return await self._view(str(args.get("path", "")))
         return await self._run(str(args.get("cmd", "")), args.get("timeout"))
+
+    async def _view(self, path: str) -> str | bytes:
+        """The container scales and encodes the picture; the host only passes on what looks like a small JPEG."""
+        self.bus.emit("chal", self.chal.id, action=clean(f"looks at {path}").replace("\n", " ")[:80])
+        res = await self.box.exec(f"python3 -I -c {shlex.quote(VIEW)} {shlex.quote(path)}", 30)
+        try:
+            data = base64.b64decode(res.output.strip(), validate=True) if not res.exit_code else b""
+        except ValueError:
+            data = b""
+        if not data.startswith(b"\xff\xd8\xff") or len(data) > VIEW_BYTES:
+            return "cannot show it: " + shape(res.output[-300:], 300, "")
+        if (digest := hashlib.sha256(data).digest()) not in self._outputs:
+            self._outputs.add(digest)
+            self._news = True
+        return data
 
     async def _run(self, cmd: str, timeout) -> str:
         if not cmd.strip():
@@ -350,12 +382,12 @@ class StageRun:
             await session.close()
             self.db.settle(self.ref)
 
-    async def _tool(self, name: str, args: dict) -> str:
+    async def _tool(self, name: str, args: dict) -> str | bytes:
         """The reply makes the model go on, so it waits for the end of a pause and heeds a budget that others used up."""
         text = await self.tools(name, args)
         if not self.tools.solved.is_set() and (stop := await self._admission(self.spent)):
             self.tools.end(stop)
-            return f"{text}\n{prompts.HANDOFF}"
+            return f"{text}\n{prompts.HANDOFF}" if isinstance(text, str) else prompts.HANDOFF
         return text
 
     def _owe(self, on: bool) -> bool:
