@@ -13,6 +13,7 @@ This measures the favourable case, that the same type returns. It says nothing a
 
 import asyncio
 import base64
+import itertools
 import json
 import math
 import os
@@ -221,7 +222,12 @@ def compare(off: list[dict], on: list[dict]) -> dict:
         a, b = ([float(r[key] or 0) for r in rows] for rows in (off, on))
         diff, r = [y - x for x, y in zip(a, b)], random.Random(1)
         hits = sum(abs(sum(d * r.choice((1, -1)) for d in diff)) >= abs(sum(diff)) - 1e-12 for _ in range(20000))
-        out[key] = {"off": sum(a), "on": sum(b), "p": round((hits + 1) / 20001, 4)}
+        fam = {}                                        # variants of a family are not independent: flip families as a whole
+        for row, d in zip(off, diff):
+            fam[row["family"]] = fam.get(row["family"], 0) + d
+        flips = [abs(sum(d * g for d, g in zip(fam.values(), signs))) for signs in itertools.product((1, -1), repeat=len(fam))]
+        out[key] = {"off": sum(a), "on": sum(b), "p": round((hits + 1) / 20001, 4),
+                    "p_family": round(sum(f >= abs(sum(diff)) - 1e-9 for f in flips) / len(flips), 4)}
     return out
 
 
@@ -250,7 +256,7 @@ def report(result: dict) -> None:
         print(f"\n{name} ({result[name].get('n', len(result['off']))} challenges)")
         for key in ("solved", "turns", "tokens", "output", "usd", "seconds"):
             v = result[name][key]
-            print(f"  {key:8} off {v['off']:12,.2f}   on {v['on']:12,.2f}   p={v['p']}")
+            print(f"  {key:8} off {v['off']:12,.2f}   on {v['on']:12,.2f}   p={v['p']}   by family {v['p_family']}")
     print("\nfamily: solved off/on, turns off/on")
     for f in FAMILIES:
         a, b = ([r for r in result[k] if r["family"] == f.__name__] for k in ("off", "on"))

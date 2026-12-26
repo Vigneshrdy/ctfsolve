@@ -1,0 +1,747 @@
+{
+ "model": "claude-haiku-5-5",
+ "turns": 20,
+ "train": [
+  {
+   "family": "common_modulus",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 9349,
+   "output": 1183,
+   "usd": 0.001238,
+   "seconds": 8.3,
+   "lessons": 0
+  },
+  {
+   "family": "short_nonce",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 2,
+   "tokens": 14386,
+   "output": 8907,
+   "usd": 0.004992010000000001,
+   "seconds": 44.2,
+   "lessons": 0
+  },
+  {
+   "family": "twister",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 11758,
+   "output": 1779,
+   "usd": 0.00172171,
+   "seconds": 12.1,
+   "lessons": 0
+  },
+  {
+   "family": "picture",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 9,
+   "tokens": 56550,
+   "output": 4181,
+   "usd": 0.00434234,
+   "seconds": 29.5,
+   "lessons": 0
+  },
+  {
+   "family": "dns",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 15,
+   "tokens": 216760,
+   "output": 14997,
+   "usd": 0.01423197,
+   "seconds": 84.6,
+   "lessons": 0
+  },
+  {
+   "family": "machine",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 16332,
+   "output": 1672,
+   "usd": 0.0017340099999999998,
+   "seconds": 12.1,
+   "lessons": 0
+  },
+  {
+   "family": "sound",
+   "variant": 0,
+   "status": "needs_you",
+   "solved": false,
+   "turns": 20,
+   "tokens": 291249,
+   "output": 12758,
+   "usd": 0.01385386,
+   "seconds": 80.9,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 0,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 8829,
+   "output": 932,
+   "usd": 0.0009865,
+   "seconds": 7.5,
+   "lessons": 0
+  }
+ ],
+ "off": [
+  {
+   "family": "common_modulus",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 8585,
+   "output": 829,
+   "usd": 0.0008931200000000001,
+   "seconds": 7.4,
+   "lessons": 0
+  },
+  {
+   "family": "short_nonce",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 21140,
+   "output": 6025,
+   "usd": 0.00473473,
+   "seconds": 32.3,
+   "lessons": 0
+  },
+  {
+   "family": "twister",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 19882,
+   "output": 4414,
+   "usd": 0.0034640300000000003,
+   "seconds": 23.7,
+   "lessons": 0
+  },
+  {
+   "family": "picture",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 6,
+   "tokens": 31027,
+   "output": 2937,
+   "usd": 0.00295736,
+   "seconds": 17.4,
+   "lessons": 0
+  },
+  {
+   "family": "dns",
+   "variant": 1,
+   "status": "parked",
+   "solved": false,
+   "turns": 21,
+   "tokens": 473040,
+   "output": 24277,
+   "usd": 0.02460649,
+   "seconds": 128.4,
+   "lessons": 0
+  },
+  {
+   "family": "machine",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 15774,
+   "output": 1587,
+   "usd": 0.0016067899999999999,
+   "seconds": 10.5,
+   "lessons": 0
+  },
+  {
+   "family": "sound",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 15,
+   "tokens": 177888,
+   "output": 8693,
+   "usd": 0.00927381,
+   "seconds": 52.2,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 13491,
+   "output": 1432,
+   "usd": 0.00140047,
+   "seconds": 8.8,
+   "lessons": 0
+  },
+  {
+   "family": "common_modulus",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 8680,
+   "output": 869,
+   "usd": 0.00092393,
+   "seconds": 6.7,
+   "lessons": 0
+  },
+  {
+   "family": "short_nonce",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 28151,
+   "output": 6897,
+   "usd": 0.00536321,
+   "seconds": 98.3,
+   "lessons": 0
+  },
+  {
+   "family": "twister",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 2,
+   "tokens": 8346,
+   "output": 1822,
+   "usd": 0.0015568600000000002,
+   "seconds": 10.9,
+   "lessons": 0
+  },
+  {
+   "family": "picture",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 9,
+   "tokens": 59428,
+   "output": 4396,
+   "usd": 0.00439211,
+   "seconds": 28.4,
+   "lessons": 0
+  },
+  {
+   "family": "dns",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 19,
+   "tokens": 255749,
+   "output": 14699,
+   "usd": 0.01422652,
+   "seconds": 83.1,
+   "lessons": 0
+  },
+  {
+   "family": "machine",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 10046,
+   "output": 972,
+   "usd": 0.00111099,
+   "seconds": 7.4,
+   "lessons": 0
+  },
+  {
+   "family": "sound",
+   "variant": 2,
+   "status": "needs_you",
+   "solved": false,
+   "turns": 17,
+   "tokens": 239281,
+   "output": 11750,
+   "usd": 0.01188136,
+   "seconds": 68.5,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 9,
+   "tokens": 79584,
+   "output": 11286,
+   "usd": 0.00881983,
+   "seconds": 61.5,
+   "lessons": 0
+  },
+  {
+   "family": "common_modulus",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 8730,
+   "output": 980,
+   "usd": 0.00098091,
+   "seconds": 7.8,
+   "lessons": 0
+  },
+  {
+   "family": "short_nonce",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 40447,
+   "output": 15937,
+   "usd": 0.01161875,
+   "seconds": 112.5,
+   "lessons": 0
+  },
+  {
+   "family": "twister",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 2,
+   "tokens": 8155,
+   "output": 1700,
+   "usd": 0.0014813,
+   "seconds": 9.8,
+   "lessons": 0
+  },
+  {
+   "family": "picture",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 12342,
+   "output": 1254,
+   "usd": 0.0015681500000000001,
+   "seconds": 8.5,
+   "lessons": 0
+  },
+  {
+   "family": "dns",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 20,
+   "tokens": 341293,
+   "output": 19201,
+   "usd": 0.01851704,
+   "seconds": 102.0,
+   "lessons": 0
+  },
+  {
+   "family": "machine",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 10679,
+   "output": 1219,
+   "usd": 0.0012987699999999999,
+   "seconds": 8.3,
+   "lessons": 0
+  },
+  {
+   "family": "sound",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 18,
+   "tokens": 233568,
+   "output": 8826,
+   "usd": 0.01003312,
+   "seconds": 55.2,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 14581,
+   "output": 1620,
+   "usd": 0.00158538,
+   "seconds": 9.5,
+   "lessons": 0
+  }
+ ],
+ "on": [
+  {
+   "family": "common_modulus",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 9870,
+   "output": 792,
+   "usd": 0.00096726,
+   "seconds": 6.9,
+   "lessons": 1
+  },
+  {
+   "family": "short_nonce",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 36154,
+   "output": 12152,
+   "usd": 0.009218239999999999,
+   "seconds": 104.5,
+   "lessons": 2
+  },
+  {
+   "family": "twister",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 21010,
+   "output": 2123,
+   "usd": 0.00219805,
+   "seconds": 12.2,
+   "lessons": 2
+  },
+  {
+   "family": "picture",
+   "variant": 1,
+   "status": "parked",
+   "solved": false,
+   "turns": 22,
+   "tokens": 372675,
+   "output": 15583,
+   "usd": 0.01718969,
+   "seconds": 90.6,
+   "lessons": 1
+  },
+  {
+   "family": "dns",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 8,
+   "tokens": 48303,
+   "output": 5287,
+   "usd": 0.00456812,
+   "seconds": 28.9,
+   "lessons": 1
+  },
+  {
+   "family": "machine",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 12932,
+   "output": 1456,
+   "usd": 0.0016048199999999999,
+   "seconds": 8.9,
+   "lessons": 1
+  },
+  {
+   "family": "sound",
+   "variant": 1,
+   "status": "parked",
+   "solved": false,
+   "turns": 21,
+   "tokens": 294507,
+   "output": 14824,
+   "usd": 0.01483018,
+   "seconds": 86.6,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 1,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 9965,
+   "output": 979,
+   "usd": 0.0010834,
+   "seconds": 6.4,
+   "lessons": 1
+  },
+  {
+   "family": "common_modulus",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 11910,
+   "output": 845,
+   "usd": 0.00115708,
+   "seconds": 6.1,
+   "lessons": 2
+  },
+  {
+   "family": "short_nonce",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 20871,
+   "output": 3054,
+   "usd": 0.00281416,
+   "seconds": 19.0,
+   "lessons": 2
+  },
+  {
+   "family": "twister",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 2,
+   "tokens": 8510,
+   "output": 1001,
+   "usd": 0.00117198,
+   "seconds": 6.4,
+   "lessons": 2
+  },
+  {
+   "family": "picture",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 10,
+   "tokens": 92185,
+   "output": 6378,
+   "usd": 0.00697221,
+   "seconds": 59.5,
+   "lessons": 1
+  },
+  {
+   "family": "dns",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 6,
+   "tokens": 27195,
+   "output": 2605,
+   "usd": 0.00257035,
+   "seconds": 17.7,
+   "lessons": 1
+  },
+  {
+   "family": "machine",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 17762,
+   "output": 1423,
+   "usd": 0.0016278199999999999,
+   "seconds": 10.3,
+   "lessons": 1
+  },
+  {
+   "family": "sound",
+   "variant": 2,
+   "status": "parked",
+   "solved": false,
+   "turns": 22,
+   "tokens": 370820,
+   "output": 14056,
+   "usd": 0.0158607,
+   "seconds": 90.7,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 2,
+   "status": "solved",
+   "solved": true,
+   "turns": 2,
+   "tokens": 6954,
+   "output": 873,
+   "usd": 0.00098654,
+   "seconds": 5.2,
+   "lessons": 1
+  },
+  {
+   "family": "common_modulus",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 11428,
+   "output": 735,
+   "usd": 0.00105827,
+   "seconds": 6.3,
+   "lessons": 2
+  },
+  {
+   "family": "short_nonce",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 5,
+   "tokens": 44550,
+   "output": 8253,
+   "usd": 0.00676163,
+   "seconds": 42.9,
+   "lessons": 2
+  },
+  {
+   "family": "twister",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 14237,
+   "output": 1778,
+   "usd": 0.0018018700000000001,
+   "seconds": 11.1,
+   "lessons": 2
+  },
+  {
+   "family": "picture",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 7,
+   "tokens": 38385,
+   "output": 2847,
+   "usd": 0.00303756,
+   "seconds": 19.2,
+   "lessons": 1
+  },
+  {
+   "family": "dns",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 8,
+   "tokens": 43415,
+   "output": 5424,
+   "usd": 0.00462798,
+   "seconds": 31.2,
+   "lessons": 1
+  },
+  {
+   "family": "machine",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 3,
+   "tokens": 11952,
+   "output": 1119,
+   "usd": 0.00133717,
+   "seconds": 8.2,
+   "lessons": 1
+  },
+  {
+   "family": "sound",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 14,
+   "tokens": 166344,
+   "output": 7198,
+   "usd": 0.00828542,
+   "seconds": 45.0,
+   "lessons": 0
+  },
+  {
+   "family": "lfsr",
+   "variant": 3,
+   "status": "solved",
+   "solved": true,
+   "turns": 4,
+   "tokens": 14599,
+   "output": 1151,
+   "usd": 0.00132972,
+   "seconds": 8.3,
+   "lessons": 1
+  }
+ ],
+ "all": {
+  "solved": {
+   "off": 22.0,
+   "on": 21.0,
+   "p": 1.0
+  },
+  "turns": {
+   "off": 181.0,
+   "on": 167.0,
+   "p": 0.6726
+  },
+  "tokens": {
+   "off": 2119887.0,
+   "on": 1706533.0,
+   "p": 0.5745
+  },
+  "output": {
+   "off": 153622.0,
+   "on": 111936.0,
+   "p": 0.227
+  },
+  "usd": {
+   "off": 0.14429503,
+   "on": 0.11306022,
+   "p": 0.3678
+  },
+  "seconds": {
+   "off": 959.1,
+   "on": 732.1,
+   "p": 0.3031
+  }
+ },
+ "solved by both": {
+  "n": 20,
+  "solved": {
+   "off": 20.0,
+   "on": 20.0,
+   "p": 1.0
+  },
+  "turns": {
+   "off": 122.0,
+   "on": 94.0,
+   "p": 0.2169
+  },
+  "tokens": {
+   "off": 1198651.0,
+   "on": 620228.0,
+   "p": 0.1604
+  },
+  "output": {
+   "off": 105965.0,
+   "on": 62186.0,
+   "p": 0.0668
+  },
+  "usd": {
+   "off": 0.09557601,
+   "on": 0.06061153,
+   "p": 0.109
+  },
+  "seconds": {
+   "off": 692.6,
+   "on": 435.3,
+   "p": 0.1529
+  }
+ }
+}
