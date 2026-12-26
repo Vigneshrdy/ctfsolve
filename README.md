@@ -15,9 +15,12 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e .
 docker build -t ctfsolve-play:1 -f sandbox/play.Dockerfile sandbox/
 ```
 
+To have the command everywhere: `ln -s "$PWD/.venv/bin/ctfsolve" ~/.local/bin/ctfsolve`.
+
 Then, per event:
 
 ```bash
+mkdir my-ctf && cd my-ctf && ctfsolve                     # this folder is the event; run it here again to continue
 .venv/bin/ctfsolve play                                   # asks for the URL and a login, then needs nothing more
 .venv/bin/ctfsolve play --resume --out runs/<event>       # continue after a quit or a crash
 CTF_TOKEN=... .venv/bin/ctfsolve play https://ctf.example --rules-allow-ai --headless --until-done

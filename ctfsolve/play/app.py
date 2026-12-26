@@ -22,6 +22,7 @@ from .box import DockerBox, cleanup, parse_services
 from .bus import Bus, Event
 from .config import ConfigError, Machine, PlayConfig, load
 from .control import ConnectError, ConnectInfo
+from .db import DB
 from .engine import Engine
 from .gate import Gate
 from .platform import CTFPlatform
@@ -37,6 +38,7 @@ def add_parser(sub) -> None:
     p.add_argument("--username", help="log in with a password (from $CTF_PASSWORD or a prompt) instead of a token")
     p.add_argument("--rules-allow-ai", action="store_true", help="confirm that this event's rules allow AI agents")
     p.add_argument("--out", type=Path, help="event folder (default: runs/<host>)")
+    p.add_argument("--here", action="store_true", help="use the current folder as event folder and continue its run, if any")
     p.add_argument("--config", type=Path, default=Path("config.toml"))
     p.add_argument("--resume", action="store_true", help="continue the run stored in the event folder")
     p.add_argument("--headless", action="store_true", help="no interface, plain log lines")
@@ -78,6 +80,20 @@ def event_folder(url: str) -> Path:
     parts = urlsplit(url)
     name = parts.netloc.rpartition("@")[2] + parts.path.rstrip("/")     # several events can share one host
     return Path("runs") / (re.sub(r"[^A-Za-z0-9.-]", "_", name) or "event")
+
+
+def here(args) -> None:
+    """Start in the current folder, or continue the run it holds."""
+    root = Path.cwd()
+    if root in (Path.home(), Path("/")):
+        raise ConfigError("make a folder for the event first: mkdir my-ctf && cd my-ctf && ctfsolve")
+    args.out = args.out or root
+    state = args.out / ".ctfsolve" / "state.sqlite"
+    if state.exists():
+        args.resume = True
+        db = DB(state)
+        args.url = args.url or db.get("event")
+        db.close()
 
 
 def build(info: ConnectInfo, cfg: PlayConfig, *, out: Path | None, config_path: Path | None, resume: bool,
@@ -232,6 +248,8 @@ def main(args) -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
     try:
+        if args.here:
+            here(args)
         cfg = configure(args)
     except ConfigError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -239,7 +257,7 @@ def main(args) -> int:
     password = os.environ.get("CTF_PASSWORD", "") if args.username else ""
     info = ConnectInfo(url=args.url or "", token="" if args.username else os.environ.get("CTF_TOKEN", ""),
                        username=args.username or "", password=password, rules_ok=args.rules_allow_ai)
-    make = partial(build, out=args.out, config_path=args.config, resume=args.resume, windows=not args.headless,
+    make = partial(build, out=args.out, config_path=args.config, resume=args.resume or args.here, windows=not args.headless,
                    web=args.web, web_public=args.web_public)
     if not args.headless:
         from .tui import PlayApp

@@ -124,7 +124,10 @@ def _known_flags(runtime: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    ap = argparse.ArgumentParser(prog="ctfsolve")
+    if not argv or argv[0].startswith(("http://", "https://")) or (
+            argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["play", "--here", *argv]
+    ap = argparse.ArgumentParser(prog="ctfsolve", epilog="Without a command: play the event in the current folder.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     if argv[:1] in (["play"], ["worker"]):     # needs the pinned packages of pyproject.toml; every other command is stdlib only
         from .play.app import add_parser, main as play

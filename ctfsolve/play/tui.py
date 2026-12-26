@@ -241,8 +241,8 @@ class ConnectScreen(Screen):
         yield Static(id="connect-horizon", markup=False)
 
     def on_mount(self) -> None:
+        self.query_one("#token" if self.info.url else "#url").focus()
         self.info = ConnectInfo()      # the inputs hold the values now
-        self.query_one("#url").focus()
         self.draw_hero()
         if self.app.animation_level != "none":
             self.set_interval(ANIM_TICK, self.anim_tick)
