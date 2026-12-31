@@ -672,6 +672,58 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     moved = [s for s in {*a, *b} if s not in a or s not in b or abs(a[s].x - b[s].x) + abs(a[s].y - b[s].y) > 5]
                     self.assertGreaterEqual(len(moved), 4, (name, other, moved))
 
+    async def test_every_other_screen_has_its_own_layout_too(self):
+        """Login, chat, log and settings: another place per design, everything reachable, nothing cut off at the side."""
+        app, seen = self.app(prefill=None, design="control"), {}
+        designs_ = [d for d in designs.DESIGNS if d != "classic"]
+        parts = {"login": ("#hero", "#connect"), "chat": ("#only-log", "#context", "#say"), "log": ("#facts", "#only-log"),
+                 "settings": ("#stage-box", "#rest")}
+
+        async def look(pilot, name):
+            for design in designs_:
+                app.set_design(design)
+                await pilot.pause(0.2)
+                screen = app.screen
+                where = {s: tuple(screen.query_one(s).region) for s in parts[name] if screen.query_one(s).region}
+                for s, (x, y, w, h) in where.items():
+                    self.assertTrue(x >= 0 and x + w <= 133 and w >= 40 and h >= 1, (name, design, s, (x, y, w, h)))
+                for w in screen.query("Input, Select, Button, Checkbox"):
+                    if w.region:
+                        self.assertLessEqual(w.region.right, w.parent.region.right, (name, design, w))
+                        self.assertGreater(w.region.width, 3, (name, design, w))
+                seen[name, design] = where
+            self.assertEqual(len({str(seen[name, d]) for d in designs_}), len(designs_), (name, seen))
+
+        async with app.run_test(size=(133, 33)) as pilot:
+            await pilot.pause()
+            await pilot.press(*"abc")
+            await look(pilot, "login")
+            app.screen.query_one("#advanced", Collapsible).collapsed = False
+            for design in designs.DESIGNS:
+                app.set_design(design)
+                await pilot.pause(0.2)
+                for part in ("#go", "#connect-hint"):
+                    r = app.screen.query_one(part).region
+                    self.assertTrue(r.height and r.bottom <= 33, (design, part, r))
+                    self.assertIs(app.screen.get_widget_at(r.x + r.width // 2, r.y)[0], app.screen.query_one(part), (design, part))
+            self.assertEqual(app.screen.query_one("#url", Input).value, "abc")
+            app.screen.query_one("#url", Input).value = INFO.url
+            app.screen.query_one("#token", Input).value = SECRET
+            app.screen.query_one("#rules", Checkbox).value = True
+            app.screen.query_one("#go", Button).press()
+            await self.ready(pilot)
+            self.fakes[-1].db.set("c0", note="Known: the key is short")
+            for key, name in (("a", "chat"), ("l", "log"), ("c", "settings")):
+                app.screen.select_challenge("c0")
+                await pilot.press(key)
+                await pilot.pause(0.2)
+                await look(pilot, name)
+                if name == "log":
+                    app.set_design("btop")
+                    await self.until(pilot, lambda: "the key is short" in self.screen_text(app))
+                await pilot.press("escape")
+                await self.until(pilot, lambda: isinstance(app.screen, tui.Dashboard) and not app.screen.rebuilding)
+
     async def test_nothing_breaks_while_a_layout_is_built(self):
         """Keys, clicks, drags and new sizes without waiting for the layout before."""
         items = chals(12)
@@ -1071,11 +1123,10 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                 app.save_screenshot(str(out / f"chat-{tag}.svg"))
                 await pilot.press("escape")
                 await pilot.pause()
-                if size == SMALL:
-                    await pilot.press("l")
-                    await pilot.pause(0.4)
-                    app.save_screenshot(str(out / f"log-{tag}.svg"))
-                    await pilot.press("l")
+                await pilot.press("l")
+                await pilot.pause(0.4)
+                app.save_screenshot(str(out / f"log-{tag}.svg"))
+                await pilot.press("l")
                 await pilot.press("h")
                 await pilot.pause()
                 app.save_screenshot(str(out / f"hint-{tag}.svg"))

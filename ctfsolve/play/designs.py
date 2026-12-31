@@ -1,8 +1,8 @@
 """The designs of the interface. Every design shows the same data with the same keys, so it can be changed at any moment.
 
 `classic` is drawn by tui.py itself. The others share the drawing functions here. `focus`, `btop` and `phosphor` also arrange the
-sections in their own way (LAYOUTS); `control` has the arrangement of its reference picture. All of that needs a window of 110
-columns; below that, every design has the compact layout and only brings its colours.
+sections in their own way (LAYOUTS for the dashboard, CSS for the other screens); `control` has the arrangement of its reference
+picture. All of that needs a window of 110 columns; below that, every design has the compact layout and only brings its colours.
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ class Design:
     cards: str = "box"          # a solver is a box, a row like a process, or a tile with its live output
     stats: str = "line"         # the numbers of the head on one line, or below each other in a box
     ladder: str = "line"        # the pipeline as well
+    strip: bool = False         # what the chat shows about the run is a strip, not a column
     css: str = ""
 
     @property
@@ -111,7 +112,7 @@ Dashboard.-wide #feed-bar { display: none; }
 Dashboard.-wide #feed { background: $background; padding: 0 1; }
 ConnectScreen.-wide #connect { background: $background; border: EDGE LINE; max-height: 21; }
 ConnectScreen.-wide .bar { background: $background; }
-LogScreen #only-log, LogScreen #only-writeup, ChatScreen #only-log, ChatScreen #context, ChatScreen #say-row {
+LogScreen #only-log, LogScreen #only-writeup, LogScreen #facts, ChatScreen #only-log, ChatScreen #context, ChatScreen #say-row {
     background: $background; border: EDGE LINE;
 }
 #ask, #ask.flag-ask { background: $background; border: EDGE $accent; }
@@ -136,6 +137,8 @@ DESIGNS: dict[str, Design] = {d.name: d for d in (
 Dashboard.-wide.-short #lanes.-two-rows, Dashboard.-wide.-short #lanes.-many-rows { height: 5; }
 Dashboard.-wide.-short #bottom { height: 5; }
 Dashboard.-wide.-short #rate-box { display: none; }
+LogScreen.-wide #facts { display: block; }
+ConnectScreen.-wide.-short #connect { max-height: 16; }
 #table > .datatable--cursor, #table:focus > .datatable--cursor { background: $foreground 88%; color: $background; }
 """),
     Design("focus", "calm, almost no borders, one warm accent",
@@ -163,6 +166,19 @@ Dashboard.-wide #rate-box, Dashboard.-wide #notes-box { border-bottom: none; }
 #table > .datatable--header { color: $foreground 55%; }
 #table > .datatable--cursor, #table:focus > .datatable--cursor { background: $panel; color: $accent; }
 ChatScreen #only-log, ChatScreen #only-head, LogScreen #only-log, LogScreen #only-head { background: $background; }
+ConnectScreen.-wide #hero { height: 2; margin: 0; }
+ConnectScreen.-wide.-short #connect { max-height: 21; }
+ConnectScreen.-wide #connect { background: $background; border: none; }
+ConnectScreen.-wide .bar { background: $background; }
+ChatScreen.-wide #context { display: none; }
+ChatScreen.-wide #talk, ChatScreen.-wide #say-row, ChatScreen.-wide #answer-row, LogScreen.-wide #pages { align-horizontal: center; }
+ChatScreen.-wide #talk #only-log { width: 100; }
+ChatScreen.-wide #say-row { height: 3; }
+ChatScreen.-wide #say { width: 100; height: 3; margin: 0; padding: 0 1; border: round $foreground 35%; background: $background; }
+ChatScreen.-wide #say:focus { border: round $accent; }
+LogScreen.-wide #only-log, LogScreen.-wide #only-writeup { width: 100; background: $background; }
+SettingsScreen.-wide #settings-body { align-horizontal: center; }
+SettingsScreen.-wide #stage-box, SettingsScreen.-wide #rest { width: 100; }
 .section { border: none; border-left: thick $panel; border-top: solid $panel; }
 .section:focus-within { border-left: thick $accent; border-top: solid $panel; }
 """),
@@ -171,6 +187,19 @@ ChatScreen #only-log, ChatScreen #only-head, LogScreen #only-log, LogScreen #onl
            dim="#6e7f96", border="#60a5fa", solving="#4bdf81", triage="#60a5fb", waiting="#a78bfa", quiet="#94a3b8", parked="#fb923c",
            live="#4bdf82", logo=("#38bdf8", "#a78bfa"), category=1.0, edge="round", head_edge="round", wrap=("┤ ", " ├"), upper=False,
            gradient=True, bar=("■", "·", "", ""), cards="row", stats="box", ladder="box", css=FRAMES + """
+ConnectScreen.-wide { layout: horizontal; }
+ConnectScreen.-wide #hero { width: 50%; height: 100%; margin: 0; content-align: center middle; }
+ConnectScreen.-wide #connect-place { width: 50%; height: 100%; align: center middle; }
+ConnectScreen.-wide #connect-shell { width: 100%; height: 100%; }
+ConnectScreen.-wide #connect { height: 1fr; max-height: 100%; }
+ConnectScreen.-wide #connect-horizon { display: none; }
+ChatScreen.-wide #context { dock: left; width: 46; border: round $accent; }
+LogScreen.-wide #pages { layout: horizontal; }
+LogScreen.-wide #facts { display: block; width: 42; height: 100%; max-height: 100%; border: round $accent; }
+LogScreen.-wide #only-log, LogScreen.-wide #only-writeup { width: 1fr; height: 100%; }
+SettingsScreen.-wide #settings-body { layout: horizontal; }
+SettingsScreen.-wide #stage-box { width: 58%; }
+SettingsScreen.-wide #rest { width: 42%; }
 Dashboard.-wide #head { border: round $accent; }
 Dashboard.-wide #rate-box { border: round $accent; }
 Dashboard.-wide #scope { height: 1fr; }
@@ -194,7 +223,18 @@ Dashboard.-wide .lane.-selected { border: none; height: 2; background: #1a3044; 
     Design("phosphor", "green CRT",
            _theme("phosphor", "#050d07", "#08140b", "#0f2a17", "#a8f0b8", "#5cf282", "#7ef59a", "#f0b43c", "#ef6860"),
            dim="#4f9460", border="#2f7541", solving="#5df383", triage="#8fdc9f", waiting="#c9a24a", quiet="#6fb47f", parked="#4f9461",
-           live="#7ff69b", logo=("#c8ffd4", "#2fae50"), head_edge="double", bar=("▓", "░", "[", "]"), arrow=" -> ", cards="tile", ladder="box", css=FRAMES + """
+           live="#7ff69b", logo=("#c8ffd4", "#2fae50"), head_edge="double", bar=("▓", "░", "[", "]"), arrow=" -> ", cards="tile", ladder="box", strip=True, css=FRAMES + """
+ConnectScreen.-wide { align: left top; }
+ConnectScreen.-wide #hero { dock: bottom; margin: 0; }
+ConnectScreen.-wide #connect-place { align: left top; }
+ConnectScreen.-wide #connect-shell { width: 100%; }
+ConnectScreen.-wide.-short #connect { max-height: 19; }
+ConnectScreen.-wide #connect-horizon { display: none; }
+ChatScreen.-wide #talk { layout: vertical; }
+ChatScreen.-wide #talk #only-log { height: 1fr; }
+ChatScreen.-wide #context { width: 100%; height: 10; }
+LogScreen.-wide #facts { display: block; dock: bottom; height: 10; max-height: 10; }
+SettingsScreen.-wide #rest { layout: grid; grid-size: 2; grid-rows: auto; }
 Dashboard.-wide #celebrate { offset: 0 0; height: 3; }
 Dashboard.-wide #pipeline { border: solid #2f7541; }
 Dashboard.-wide #waves { border: none; }
@@ -477,7 +517,11 @@ def countdown(dash, now: float, width: int) -> tuple[Text, Text]:
 
 
 def hero(d: Design, width: int, connecting: bool) -> Text:
-    """The logo of the login screen."""
+    """The logo of the login screen, or in a design without frames only the name."""
+    if not d.frames:
+        text = "connecting to the event..." if connecting else "connect to a CTF event"
+        pad = " " * max(0, (width - 72) // 2)           # above the first column of the form
+        return Text.assemble(pad, ("ctfsolve", f"bold {d.theme.accent}"), (f"  ·  {text}", d.dim))
     out, pad = Text("\n\n", no_wrap=True), " " * max(0, (width - tui_art._WORDMARK_W) // 2)
     for line in tui_art._WORDMARK:
         out.append(pad)
@@ -488,33 +532,45 @@ def hero(d: Design, width: int, connecting: bool) -> Text:
     return out.append("\n" + (text.upper() if d.upper else text).center(width), d.theme.accent if connecting else d.dim)
 
 
-def context(dash, chat) -> Text:
-    """What the chat shows beside the conversation."""
+def context(dash, chat, width: int) -> Text:
+    """What the chat shows of the run: a column beside the conversation, or a strip with its parts side by side."""
     d, t = dash.app.design, dash.app.design.theme
     rows = sorted(dash.rows.values(), key=lambda r: r.order())
     count = Counter(r.status for r in rows)
-    out = Text()
+    found: list[Text] = []
 
-    def part(name: str) -> None:
-        out.append(("\n" if out else "") + (name.upper() if d.upper else name) + "\n", f"bold {t.foreground}")
+    def part(name: str) -> Text:
+        found.append(Text().append((name.upper() if d.upper else name) + "\n", f"bold {t.foreground}"))
+        return found[-1]
 
-    part("Run")
+    out = part("Run")
     for label, n, style in (("solved", f"{count[Status.SOLVED]}/{len(rows)}", t.success), ("active", sum(r.live for r in rows), d.solving),
                             ("need you", count[Status.NEEDS_YOU], t.warning), ("parked", count[Status.PARKED], d.parked)):
         out.append(f"  {label:<10}", d.dim).append(f"{n}\n", style)
     for name, status, style in (("Need you", Status.NEEDS_YOU, t.warning), ("Solving", Status.SOLVING, d.solving)):
         if some := [r for r in rows if r.status is status]:
-            part(name)
-            for r in some[:8]:
+            out, most = part(name), 5 if d.strip else 8
+            for r in some[:most]:
                 out.append(f"  {r.name[:34]}\n", style)
-            if len(some) > 8:
-                out.append(f"  +{len(some) - 8} more\n", d.dim)
-    part("This chat")
+            if len(some) > most:
+                out.append(f"  +{len(some) - most} more\n", d.dim)
+    out = part("This chat")
     out.append(f"  {chat.model}\n  {chat.tokens:,} tokens, ${chat.usd:.3f}\n", d.dim)
-    part("Try")
+    out = part("Try")
     for text in ("why is X parked?", "give X the hint ...", "retry all parked crypto", "at most 3 at once", "list the files of X"):
         out.append(f"  {text}\n", d.dim)
-    return out
+    if not d.strip:
+        return Text("\n").join(found)
+    columns, each = [p.split("\n") for p in found], max(12, width // len(found))
+    lines = []
+    for y in range(max(map(len, columns))):
+        line = Text(no_wrap=True)
+        for column in columns:
+            cell = column[y].copy() if y < len(column) else Text()
+            cell.truncate(each - 1, overflow="ellipsis", pad=True)
+            line.append_text(cell).append(" ")
+        lines.append(line)
+    return Text("\n").join(lines)
 
 
 def tag(d: Design, line: Text) -> Text:

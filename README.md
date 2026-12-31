@@ -51,7 +51,7 @@ are not part of the run's totals.
 **Designs.** `d` (or `f2` on any screen) changes the design at any moment. Each arranges the screen in its own way: `control` (the
 default) has the solvers as cards above the list; `focus` a slim list, one large log and a prompt for the chat (`/`); `btop` a graph
 of the tokens on top and the solvers as rows; `phosphor` a wall with the live output of every solver; `classic` is the first design.
-They need a window of 110 columns; smaller ones have one compact layout. `c` has the designs in a list. The event remembers it; "Save, also for new events" makes it the default.
+Login, chat, log and settings are arranged differently in each as well. The layouts need a window of 110 columns; smaller ones have one compact layout. `c` has the designs in a list. The event remembers it; "Save, also for new events" makes it the default.
 
 **Look.** The interface is animated (about a fifth of one CPU core). `TEXTUAL_ANIMATIONS=none` turns all motion off.
 

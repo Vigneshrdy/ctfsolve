@@ -240,6 +240,7 @@ def read_limits(screen: Screen, cfg: PlayConfig) -> None:
 
 class ConnectScreen(Screen):
     HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
+    VERTICAL_BREAKPOINTS = [(0, "-short"), (42, "-tall")]
 
     def __init__(self, info: ConnectInfo, error: str = "") -> None:
         super().__init__()
@@ -250,7 +251,7 @@ class ConnectScreen(Screen):
     def compose(self) -> ComposeResult:
         i = self.info
         yield Static(id="hero", markup=False)
-        with Center(), Vertical(id="connect-shell"):
+        with Center(id="connect-place"), Vertical(id="connect-shell"):
             with VerticalScroll(id="connect"):
                 if i.saved:
                     yield Label(i.saved, id="saved")
@@ -469,6 +470,7 @@ class MachinePanel(Vertical):
 
 
 class SettingsScreen(Screen[bool]):
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
     BINDINGS = [Binding("ctrl+s", "save", "Save"), Binding("escape", "dismiss(False)", "Cancel")]
 
     def compose(self) -> ComposeResult:
@@ -476,50 +478,55 @@ class SettingsScreen(Screen[bool]):
         themes = sorted(self.app.dark_themes())
         theme = cfg.look.theme if cfg.look.theme in themes else DARK.name
         with VerticalScroll(id="settings-body"):
-            yield Static("SOLVER STAGES", classes="sec-kicker", markup=False)
-            with Vertical(id="stages"):
-                for s in cfg.stages:
-                    yield StagePanel(s)
-            yield Button("+ Add stage", id="add", compact=True)
-            with Vertical(classes="section") as box:
-                box.border_title = "Limits and filters"
-                yield from limit_rows(cfg)
-                yield row("Token limit", Input(str(cfg.limits.global_tokens), id="global_tokens", compact=True),
-                          Label("0 = no limit", classes="note"))
-            with Vertical(classes="section") as box:
-                box.border_title = "Options"
-                yield Check("Learn from finished challenges and use it for similar ones", cfg.options.memory, id="memory",
-                            compact=True)
-                yield Check("Write a writeup after each solve", cfg.options.writeup, id="writeup", compact=True)
-                yield row("No writeup", Input(", ".join(cfg.options.writeup_skip), id="writeup_skip", compact=True,
-                                              placeholder="categories to leave out, for example: misc, osint"))
-                yield Check("Allow racing two models on one challenge", cfg.options.race, id="race", compact=True)
-            with Vertical(classes="section") as box:
-                box.border_title = "Worker machines"
-                yield Static(
-                    "Added or removed machines apply on next start. Key comes from env CTFSOLVE_WORKER_KEY.",
-                    classes="note", markup=False,
-                )
-                with Vertical(id="machines"):
-                    for m in cfg.machines:
-                        yield MachinePanel(m)
-                yield Button("+ Add machine", id="add-machine", compact=True)
-            with Vertical(classes="section") as box:
-                box.border_title = "Look"
-                yield row("Design", Select([(f"{d.name}: {d.about}", d.name) for d in designs.DESIGNS.values()],
-                                           value=self.app.design.name, allow_blank=False, id="design", compact=True))
-                yield Static("Theme and accent belong to the classic design.", classes="note", markup=False)
-                yield row("Theme", Select([(t, t) for t in themes], value=theme, allow_blank=False, id="theme",
-                                          compact=True))
-                yield row("Accent", Input(cfg.look.accent, id="accent", compact=True),
-                          Static("", id="accent-swatch", markup=False),
-                          Label("like #7dd3fc", classes="note"))
+            with Vertical(id="stage-box"):
+                yield Static("SOLVER STAGES", classes="sec-kicker", markup=False)
+                with Vertical(id="stages"):
+                    for s in cfg.stages:
+                        yield StagePanel(s)
+                yield Button("+ Add stage", id="add", compact=True)
+            with Vertical(id="rest"):
+                yield from self.compose_rest(cfg, themes, theme)
         with Horizontal(classes="bar"):
             yield Button("Save", variant="primary", id="save", compact=True)
             yield Button("Save, also for new events", id="default", compact=True)
             yield Button("Cancel", id="cancel", compact=True)
             yield Static("", id="error", markup=False)
         yield Footer(show_command_palette=False)
+
+    def compose_rest(self, cfg: PlayConfig, themes: list[str], theme: str) -> ComposeResult:
+        with Vertical(classes="section") as box:
+            box.border_title = "Limits and filters"
+            yield from limit_rows(cfg)
+            yield row("Token limit", Input(str(cfg.limits.global_tokens), id="global_tokens", compact=True),
+                      Label("0 = no limit", classes="note"))
+        with Vertical(classes="section") as box:
+            box.border_title = "Options"
+            yield Check("Learn from finished challenges", cfg.options.memory, id="memory",
+                        compact=True)
+            yield Check("Write a writeup after each solve", cfg.options.writeup, id="writeup", compact=True)
+            yield row("No writeup", Input(", ".join(cfg.options.writeup_skip), id="writeup_skip", compact=True,
+                                          placeholder="categories to leave out, for example: misc, osint"))
+            yield Check("Allow racing two models on one challenge", cfg.options.race, id="race", compact=True)
+        with Vertical(classes="section") as box:
+            box.border_title = "Worker machines"
+            yield Static(
+                "Added or removed machines apply on next start. Key comes from env CTFSOLVE_WORKER_KEY.",
+                classes="note", markup=False,
+            )
+            with Vertical(id="machines"):
+                for m in cfg.machines:
+                    yield MachinePanel(m)
+            yield Button("+ Add machine", id="add-machine", compact=True)
+        with Vertical(classes="section") as box:
+            box.border_title = "Look"
+            yield row("Design", Select([(f"{d.name}: {d.about}", d.name) for d in designs.DESIGNS.values()],
+                                       value=self.app.design.name, allow_blank=False, id="design", compact=True))
+            yield Static("Theme and accent belong to the classic design.", classes="note", markup=False)
+            yield row("Theme", Select([(t, t) for t in themes], value=theme, allow_blank=False, id="theme",
+                                      compact=True))
+            yield row("Accent", Input(cfg.look.accent, id="accent", compact=True),
+                      Static("", id="accent-swatch", markup=False),
+                      Label("like #7dd3fc", classes="note"))
 
     def restyle(self) -> None:
         self.query_one("#design", Select).value = self.app.design.name
@@ -667,7 +674,8 @@ class SolverLane(Static):
 
 
 class LogScreen(Screen):
-    """Everything the models did on one challenge, also in earlier runs, and nothing else."""
+    """Everything the models did on one challenge, also in earlier runs, and in most designs what is known about it."""
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
     BINDINGS = [Binding("escape,q,l", "app.pop_screen", "Back", key_display="esc"),
                 Binding("w", "writeup", "Log/writeup")]
 
@@ -679,19 +687,28 @@ class LogScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Static(self.head, id="only-head")
-        yield RichLog(id="only-log", max_lines=20_000, min_width=10, wrap=True)
-        with VerticalScroll(id="only-writeup"):
-            yield Markdown(open_links=False)        # it quotes the challenge, which is not to be trusted
+        with Vertical(id="pages"):
+            with VerticalScroll(id="facts"):
+                yield Static(id="facts-text", markup=False)
+            yield RichLog(id="only-log", max_lines=20_000, min_width=10, wrap=True)
+            with VerticalScroll(id="only-writeup"):
+                yield Markdown(open_links=False)    # it quotes the challenge, which is not to be trusted
         yield Footer(show_command_palette=False, compact=True)
 
     def on_mount(self) -> None:
         self.query_one("#only-log").focus()
+        self.name_frames()
         self.poll()
         if not self.read:
             self.query_one("#only-log", RichLog).write(Text("No model has worked on this challenge yet.", style=DIM))
         self.set_interval(0.5, self.poll)
 
+    def name_frames(self) -> None:
+        for selector, name in (("#facts", "Overview"), ("#only-log", "Solver log"), ("#only-writeup", "Writeup")):
+            self.query_one(selector).border_title = designs.title(LOOK, 40, [name])
+
     def restyle(self) -> None:
+        self.name_frames()
         self.read, self.last = {}, None
         self.query_one("#only-log", RichLog).clear()
         self.poll()
@@ -708,6 +725,9 @@ class LogScreen(Screen):
         (page if page.display else log_).focus()
 
     def poll(self) -> None:
+        dash = next((s for s in self.app.screen_stack if isinstance(s, Dashboard)), None)
+        if dash and self.cid in dash.rows:
+            self.query_one("#facts-text", Static).update(dash.notes(self.cid))
         box = self.query_one("#only-log", RichLog)
         end = not self.read or box.is_vertical_scroll_end      # do not pull the reader away from older lines
         for path in self.app.controller.transcripts(self.cid):
@@ -781,7 +801,7 @@ class ChatScreen(Screen):
         chat = self.app.chat
         dash = next((s for s in self.app.screen_stack if isinstance(s, Dashboard)), None)
         if dash and self.query_one("#context").display:
-            text = designs.context(dash, chat)
+            text = designs.context(dash, chat, self.size.width - 6)
             if text != getattr(self, "beside", None):
                 self.beside = text
                 self.query_one("#context-text", Static).update(text)
@@ -2407,6 +2427,7 @@ class PlayApp(App):
         max-height: 19;
         scrollbar-size-vertical: 1;
     }
+    ConnectScreen.-wide.-short #connect { max-height: 16; }
     ConnectScreen.-narrow #connect { padding: 0 2; max-height: 18; }
     #connect > .row, #connect > Check { margin-bottom: 0; }
     #rules { margin-top: 1; }
@@ -2546,6 +2567,11 @@ class PlayApp(App):
     #log-head { height: 1; padding: 0 1; background: $panel 55%; }
     RichLog { background: $background; scrollbar-size-vertical: 1; }
     #only-head { height: 1; padding: 0 1; background: $panel; }
+    #pages { height: 1fr; }
+    #facts { display: none; height: auto; max-height: 40%; padding: 0 1; scrollbar-size-vertical: 1; }
+    #facts-text { height: auto; }
+    #stage-box, #rest { height: auto; }
+    #rest Check { max-width: 100%; height: auto; }
     #only-writeup { height: 1fr; display: none; background: $surface; padding: 0 1; }
     #talk { height: 1fr; }
     #talk #only-log { width: 1fr; height: 100%; }
