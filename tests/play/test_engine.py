@@ -73,6 +73,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         cfg.stages = [Stage("claude", HAIKU, "", 6, 0.05), Stage("claude", SONNET, "medium", 6, 0.5),
                       Stage("claude", OPUS, "high", 6, 2.0)]
         cfg.limits.global_usd = 0
+        cfg.options.writeup_ai = False          # these tests count the sessions
         for k, v in limits.items():
             setattr(cfg.limits, k, v)
         return cfg
@@ -924,7 +925,9 @@ class PollTest(Base):
         await self.finish(e)
         self.assertEqual(self.status(e, "1"), "solved")
         self.assertFalse((self.root / "flags.json").exists())
-        self.assertFalse((self.root / "writeups" / "misc" / "chal1.md").exists())
+        text = (self.root / "writeups" / "misc" / "chal1.md").read_text()
+        self.assertIn("NOT solved by us", text)
+        self.assertNotIn(FLAG, text)
 
     async def test_poll_revokes_a_service_while_the_solver_runs(self):
         old, new = [Service("a.example", 1, "a.example")], [Service("a.example", 2, "a.example")]

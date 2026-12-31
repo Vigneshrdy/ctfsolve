@@ -503,7 +503,8 @@ class SettingsScreen(Screen[bool]):
             box.border_title = "Options"
             yield Check("Learn from finished challenges", cfg.options.memory, id="memory",
                         compact=True)
-            yield Check("Write a writeup after each solve", cfg.options.writeup, id="writeup", compact=True)
+            yield Check("Write writeups, solved or not", cfg.options.writeup, id="writeup", compact=True)
+            yield Check("Let a model explain them (uses tokens)", cfg.options.writeup_ai, id="writeup_ai", compact=True)
             yield row("No writeup", Input(", ".join(cfg.options.writeup_skip), id="writeup_skip", compact=True,
                                           placeholder="categories to leave out, for example: misc, osint"))
             yield Check("Allow racing two models on one challenge", cfg.options.race, id="race", compact=True)
@@ -586,6 +587,7 @@ class SettingsScreen(Screen[bool]):
         cfg.limits.global_tokens = number(self.query_one("#global_tokens", Input).value, "token limit")
         cfg.options.memory = self.query_one("#memory", Checkbox).value
         cfg.options.writeup = self.query_one("#writeup", Checkbox).value
+        cfg.options.writeup_ai = self.query_one("#writeup_ai", Checkbox).value
         cfg.options.writeup_skip = names(self.query_one("#writeup_skip", Input).value)
         cfg.options.race = self.query_one("#race", Checkbox).value
         cfg.look.design = self.query_one("#design", Select).value
@@ -719,7 +721,7 @@ class LogScreen(Screen):
             try:
                 text = self.writeup.read_text(errors="replace")
             except (AttributeError, OSError):
-                return self.app.notify("No writeup yet. It is written when the challenge is solved.", severity="warning")
+                return self.app.notify("No writeup yet. It is written when the work on the challenge ends.", severity="warning")
             await page.query_one(Markdown).update("\n".join(clean(line) for line in text.splitlines()))
         page.display, log_.display = not page.display, page.display
         (page if page.display else log_).focus()

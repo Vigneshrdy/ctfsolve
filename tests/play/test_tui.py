@@ -1002,6 +1002,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                                         ("writeup_skip", "misc"), ("accent", "#ff8800")):
                         screen.query_one(f"#{name}", Input).value = value
                     screen.query_one("#writeup", Checkbox).value = False
+                    screen.query_one("#writeup_ai", Checkbox).value = False
                     screen.query_one("#race", Checkbox).value = True
                     screen.query_one("#design", Select).value = "classic"
                     screen.query_one("#theme", Select).value = "nord"
@@ -1012,6 +1013,7 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
                     want.filters = config.Filters(["web", "pwn"], 50, 400)
                     want.limits.global_usd, want.limits.concurrency, want.limits.global_tokens = 12.5, 9, 1000
                     want.options.writeup, want.options.writeup_skip, want.options.race = False, ["misc"], True
+                    want.options.writeup_ai = False
                     want.look, want.machines = config.Look("classic", "nord", "#ff8800"), cfg.machines
                     self.assertEqual(config.load(self.path), want)
                     self.assertEqual(self.fakes[-1].cfg, want)

@@ -65,6 +65,7 @@ class MachinesTest(unittest.IsolatedAsyncioTestCase):
     def engine(self, chals, answers, machines, local=0, scripts=lambda m: []):
         cfg = PlayConfig(stages=[Stage("claude", HAIKU, "", 6, 0.05), Stage("claude", SONNET, "", 6, 0.5)],
                          machines=machines)
+        cfg.options.writeup_ai = False
         cfg.limits.concurrency, cfg.limits.global_usd = local, 0
         cfg.validate()
         self.platform = FakePlatform(chals, answers)

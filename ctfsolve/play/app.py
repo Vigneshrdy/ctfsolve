@@ -64,6 +64,11 @@ def add_parser(sub) -> None:
     n.add_argument("folder", nargs="*", type=Path, help="event folders (default: the current one)")
     s = sub.add_parser("lessons", help="show what was learned")
     s.add_argument("--forget", type=int, metavar="N", help="delete lesson #N")
+    u = sub.add_parser("writeups", help="write the missing writeups of an event, for solved and unsolved challenges")
+    u.add_argument("folder", nargs="?", type=Path, help="event folder (default: the current one)")
+    u.add_argument("--out", type=Path, metavar="DIR", help="where to put them (default: writeups/ in the event folder)")
+    u.add_argument("--only", action="append", metavar="ID", help="only this challenge id or name (repeatable)")
+    u.add_argument("--plain", action="store_true", help="only from the record, without a model")
     sub.add_parser("chat", help="chat with Claude; in an event folder it knows the run")
     w = sub.add_parser("worker", help="lend this machine's Docker and CLI login to an orchestrator on the tailnet")
     w.add_argument("--bind", required=True, metavar="IP:PORT", help="this machine's tailnet address")
@@ -283,6 +288,9 @@ def main(args) -> int:
     if args.cmd in ("learn", "lessons"):
         from .memory import main as learn
         return learn(args)
+    if args.cmd == "writeups":
+        from .writeup import main as write
+        return write(args)
     if args.cmd == "chat":
         from .chat import terminal
         terminal(Path.cwd())

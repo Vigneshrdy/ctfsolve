@@ -222,19 +222,17 @@ class Busy(Exception):
     """A usage limit; the lesson can be written later."""
 
 
-async def learn(db: DB, cid: str, key: str, memory: Memory, stage: Stage, make_session, server, prices=None) -> str:
-    """Write the lesson of a finished challenge. Returns it, or "" if there is none."""
-    solved = outcome(db, cid)
-    rows = [r for r in db.usage(cid) if r["stage"] > 0]
-
+async def ask(db: DB, cid: str, stage: Stage, system: str, message: str, make_session, server, prices=None,
+              timeout: float = TIMEOUT) -> str:
+    """One question to a model without tools, counted as stage 0 of the challenge. "" if there is no usable answer."""
     async def no_tool(name: str, args: dict) -> str:
-        return "No tools here. Reply with the four lines."
+        return "No tools here. Reply with the text that was asked for."
 
     tool_key, url = server.register(no_tool)
-    session, text = make_session(replace(stage, max_turns=2, budget_usd=0.0, effort=""), SYSTEM, url), ""
+    session, text = make_session(replace(stage, max_turns=2, budget_usd=0.0, effort=""), system, url), ""
     try:
-        async with asyncio.timeout(TIMEOUT):
-            await session.start(record(db, cid, solved))
+        async with asyncio.timeout(timeout):
+            await session.start(message)
             async for ev in session.events():
                 if isinstance(ev, Turn):
                     u = ev.usage
@@ -250,6 +248,14 @@ async def learn(db: DB, cid: str, key: str, memory: Memory, stage: Stage, make_s
     finally:
         await server.unregister(tool_key)
         await session.close()
+    return text
+
+
+async def learn(db: DB, cid: str, key: str, memory: Memory, stage: Stage, make_session, server, prices=None) -> str:
+    """Write the lesson of a finished challenge. Returns it, or "" if there is none."""
+    solved = outcome(db, cid)
+    rows = [r for r in db.usage(cid) if r["stage"] > 0]
+    text = await ask(db, cid, stage, SYSTEM, record(db, cid, solved), make_session, server, prices)
     text = _redact(db, cid, clean(text)).strip()[:LESSON_CHARS]
     if not re.search(r"^\W*(SIGNS|METHOD)\b", text, re.M):
         text = ""                                       # NONE, a refusal or chatter; kept empty so nobody asks again

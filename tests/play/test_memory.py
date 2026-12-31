@@ -212,7 +212,7 @@ class LearnTest(unittest.IsolatedAsyncioTestCase):
             return FakeSession(stage, system, url, script)
         for limited in (False, True):
             cfg = PlayConfig()
-            cfg.stages = [Stage("claude", HAIKU, "", 6)]
+            cfg.stages, cfg.options.writeup_ai = [Stage("claude", HAIKU, "", 6)], False
             e = Engine(self.dir / f"e{limited}", cfg, FakePlatform([chal("1", text="Format: ctf{...}")], {"1": FLAG}),
                        make_gate=Gate, make_session=model, memory=self.m, parse_services=lambda c: ([], []),
                        make_box=lambda c, work, services: FakeBox(work, {"solve": f"{FLAG}\n".encode()}))
@@ -235,7 +235,7 @@ class LearnTest(unittest.IsolatedAsyncioTestCase):
             return s
         for enabled, event in ((True, "one"), (True, "two"), (False, "three")):
             solvers, cfg = [], PlayConfig()
-            cfg.stages, cfg.options.memory = [Stage("claude", HAIKU, "", 6)], enabled
+            cfg.stages, cfg.options.memory, cfg.options.writeup_ai = [Stage("claude", HAIKU, "", 6)], enabled, False
             p = FakePlatform([chal("1", text=RSA + " Flag format: ctf{...}")], {"1": FLAG})
             p.base_url = f"http://{event}.invalid"
             e = Engine(self.dir / event, cfg, p, make_gate=Gate, make_session=model, memory=self.m,

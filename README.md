@@ -26,13 +26,20 @@ mkdir my-ctf && cd my-ctf && ctfsolve                     # this folder is the e
 CTF_TOKEN=... .venv/bin/ctfsolve play https://ctf.example --rules-allow-ai --headless --until-done
 ```
 
-Results are in `runs/<event>/`: `flags.json`, and `writeups/<category>/<challenge>.md` for each solve. The state, all command
+Results are in `runs/<event>/`: `flags.json`, and `writeups/<category>/<challenge>.md` for every challenge that was worked on, with
+a list in `writeups/README.md`. The state, all command
 output and the transcripts are in `runs/<event>/.ctfsolve/` (private to you; it holds candidate flags).
 
 **How a challenge is solved.** A script without a model looks through the files first. Then one model session at a time works
 in the challenge's own container: Haiku, Sonnet, Opus by default. Each stage has a turn and context cap (and a dollar cap if you set one), and hands a
 short note to the next. Stage 3 starts only when no challenge is left in stages 1 and 2. A challenge that fails every stage
 is parked; `r` tries it again.
+
+**Writeups.** When the work on a challenge ends, the second stage's model writes it up from the recorded commands. Solved: summary,
+first look, weakness, solution step by step, dead ends, takeaways, full solve script. Not solved: what is known, what was tried and
+why it failed, where it is stuck, how to continue. The model sees no flags; the accepted one is only in the header. A file you
+edit is not written again. `ctfsolve writeups [folder]` writes the missing ones of any event (`--plain`: without a model). They hold
+flags and service addresses, so do not publish them while the event runs.
 
 **What is submitted.** Only a flag that matches the format, is no placeholder, and was printed by a command before a model
 typed it. Wrong answers are followed by waits of 0, 30, 120 and 300 s. If attempts are limited, the last one is never used;

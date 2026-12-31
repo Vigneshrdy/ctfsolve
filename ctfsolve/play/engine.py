@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import flags, memory, prompts
+from . import flags, memory, prompts, writeup
 from .backends import Session
 from .box import MIN_FREE
 from .bus import Bus
@@ -165,6 +165,8 @@ class Engine:
         self._chat_box = ""             # the challenge whose container the operator's chat used last
         self._unlearned: set[str] = set()       # writing a lesson failed; the next start tries again
         self._learn_after = 0.0
+        self._unwritten: set[str] = set()       # the same for writeups
+        self._write_after = 0.0
         self.make_box, self.make_session, self.parse_services = make_box, make_session, parse_services
         self.gate = make_gate(self.db, platform, self.bus)
         self.gate.on_solved(self._on_solved)
@@ -252,6 +254,7 @@ class Engine:
             self._loops.append(asyncio.create_task(self._poll_loop(), name="poll"))
             if self.memory:
                 self._loops.append(asyncio.create_task(self._learn_loop(), name="learn"))
+            self._loops.append(asyncio.create_task(self._write_loop(), name="write"))
             if len(self.hosts) > 1:
                 self._loops.append(asyncio.create_task(self._health_loop(), name="health"))
             await self._schedule_loop()
@@ -632,6 +635,44 @@ class Engine:
                 self._unlearned.add(job[0])
             self.wake.set()
 
+    def _wants_writeup(self, chal: Chal) -> bool:
+        return bool(self.cfg.options.writeup and chal.dir
+                    and chal.category.lower() not in {c.lower() for c in self.cfg.options.writeup_skip})
+
+    def _to_write(self) -> str | None:
+        """The next finished challenge, solved or not, whose writeup is missing or outdated."""
+        by_model = self.cfg.options.writeup_ai and not self._held(self.hosts[""]) and time.monotonic() >= self._write_after
+        if not self.ready.is_set():
+            return None
+        for c in self.db.chals():
+            if c.id in self.active or c.id in self._unwritten or not self._wants_writeup(c) \
+                    or self.db.state(c.id)["status"] not in writeup.ENDED or not self.db.runs(c.id):
+                continue
+            if writeup.needed(self.writeup(c.id), writeup.state_of(self.db, c.id), by_model and writeup.attempted(self.db, c.id)):
+                return c.id
+        return None
+
+    async def _write_loop(self) -> None:
+        while True:
+            if not (cid := self._to_write()):
+                await asyncio.sleep(LEARN_EVERY)
+                continue
+            await asyncio.sleep(0)                      # one after the other, but the rest of the program goes on
+            path, by_model = self.writeup(cid), self.cfg.options.writeup_ai and time.monotonic() >= self._write_after
+            try:
+                model = self.make_session if by_model and not self._held(self.hosts[""]) else None
+                if await writeup.write(self.db, cid, path, self.cfg, model, self.server):
+                    self.bus.emit("notice", level="info", text=f"writeup of {clean(self.db.chal(cid).name)[:60]} is ready")
+                elif model:
+                    self._unwritten.add(cid)    # the file has the record; a restart asks the model again
+                writeup.index(self.db, self.root / "writeups")
+            except memory.Busy:
+                self._write_after = time.monotonic() + LEARN_WAIT
+            except Exception as e:              # solving goes on without it
+                log.warning("no writeup of %s: %s", cid, type(e).__name__)
+                self._unwritten.add(cid)
+            self.wake.set()
+
     def _lessons(self, chal: Chal, brief: str) -> str:
         if not self.memory or not self.cfg.options.memory:
             return ""
@@ -660,7 +701,7 @@ class Engine:
                 self._launch(*pick)
             limits = [h.limited_until for h in self.hosts.values() if not h.down and now < h.limited_until]
             waiting_on_limit = bool(limits) or not self.ready.is_set()
-            if not self.active and not waiting_on_limit and not self._to_learn():
+            if not self.active and not waiting_on_limit and not self._to_learn() and not self._to_write():
                 self.idle.set()
             else:
                 self.idle.clear()
@@ -946,34 +987,14 @@ class Engine:
         tokens = sum(r["input"] + r["cache_write"] + r["cache_read"] + r["output"] for r in rows)
         append_private(self.root / "flags.json", {"id": cid, "challenge": chal.name, "category": chal.category,
                                                   "flag": flag, "model": model, "backend": backend, "tokens": tokens})
-        skip = {c.lower() for c in self.cfg.options.writeup_skip}
-        if self.cfg.options.writeup and chal.dir and chal.category.lower() not in skip:
-            self._writeup(chal, flag, model, tokens)
+        if self._wants_writeup(chal) and writeup.needed(self.writeup(cid), state := writeup.state_of(self.db, cid), False):
+            writeup.save(self.writeup(cid), writeup.build(self.db, cid), state)     # at once; _write_loop explains it later
         self._emit_status(cid)
 
     def writeup(self, cid: str) -> Path | None:
         """writeups/<category>/<challenge>.md, named like the challenge's own folder."""
         c = self.db.chal(cid)
-        return self.root / "writeups" / c.dir.parent.name / f"{c.dir.name}.md" if c and c.dir else None
-
-    def _writeup(self, chal: Chal, flag: str, model: str, tokens: int) -> None:
-        """Built from the recorded commands, so it costs no tokens."""
-        st = self.db.state(chal.id)
-        steps = []
-        for r in self.db.runs(chal.id)[-12:]:
-            path = Path(r["evidence"])
-            out = clean(path.read_bytes()[:3000].decode(errors="replace")).strip()[:800] if path.exists() else ""
-            steps.append(f"Step {r['n']} (exit {r['exit_code']}):\n\n" + _fence(r["cmd"][:4000]) + "\n\n" + _fence(out))
-        body = [f"# {chal.name}", f"Category: {chal.category}. Points: {chal.points}. Solved by: {model}. "
-                f"Tokens: {tokens}.", f"Flag: `{flag}`", "## Triage", _fence(st["brief"])]
-        if st["note"]:
-            body += ["## Notes from earlier stages", st["note"]]
-        body += ["## Last commands", *steps]
-        path = self.writeup(chal.id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write("\n\n".join(body) + "\n")
+        return writeup.path_of(self.root / "writeups", c) if c and c.dir else None
 
     # operator actions --------------------------------------------------------------------
     def paused(self) -> bool:
@@ -1105,8 +1126,3 @@ class Engine:
 
     def worker_attach(self, cid: str) -> list[str] | None:
         return self._attach(cid) if self._attach else None
-
-
-def _fence(text: str) -> str:
-    ticks = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
-    return f"{ticks}\n{text}\n{ticks}"

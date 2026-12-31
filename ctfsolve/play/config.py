@@ -56,7 +56,8 @@ class Filters:
 
 @dataclass
 class Options:
-    writeup: bool = True
+    writeup: bool = True           # of every challenge that was worked on, solved or not
+    writeup_ai: bool = True        # a model explains it; without, only the record
     writeup_skip: list[str] = field(default_factory=list)   # categories without a writeup
     memory: bool = True            # learn from finished challenges and show the lessons to solvers of similar ones
     race: bool = False             # allow the manual race action
