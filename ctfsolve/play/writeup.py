@@ -289,7 +289,7 @@ def tidy(db: DB, cid: str, text: str, first: str) -> str:
 
 async def write(db: DB, cid: str, path: Path, cfg: PlayConfig, make_session=None, server=None) -> bool:
     """Write the file. True if a model wrote the text; needs make_session and server. Raises memory.Busy at a usage limit."""
-    state, text, stage = state_of(db, cid), "", cfg.stages[min(1, len(cfg.stages) - 1)]     # the first is too brief for this
+    state, text, stage = state_of(db, cid), "", cfg.stages[0]        # the cheapest model; it only retells a finished run
     if make_session and attempted(db, cid):
         solved = bool(_own(db, cid))
         reply = await ask(db, cid, stage, SOLVED if solved else OPEN, record(db, cid), make_session, server, cfg.prices, TIMEOUT)

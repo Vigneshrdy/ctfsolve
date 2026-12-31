@@ -96,7 +96,7 @@ class WriteupTest(unittest.IsolatedAsyncioTestCase):
         for s in self.sessions:
             self.assertNotIn(FLAG, s.messages[0])
             self.assertNotIn(OTHER, s.messages[0])
-            self.assertEqual(s.stage.model, MODEL)
+            self.assertEqual(s.stage.model, self.cfg.stages[0].model, "the writeup uses the cheapest stage")
         index = (self.out / "README.md").read_text()
         self.assertIn("1 solved, 3 not solved", index)
         self.assertNotIn(FLAG, index)
